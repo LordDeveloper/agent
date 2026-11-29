@@ -564,9 +564,8 @@ class L2tpDriver(CoreDriver):
         await self.audit.record('update', f'{self.key}/server/{server.get("id")}')
         await self._write_stack_configs()
         if ipsec_changed or pool_changed:
-            # Start units that are down. Do not pkill charon or bounce xl2tpd
-            # unless the address pool, listen port, or listen address changed.
-            await self._ensure_services(start=True, restart=False)
+            # left= / listen-addr rebinds UDP 500/4500; ipsec reload is not enough.
+            await self._ensure_services(start=True, restart=listen_changed)
         if ipsec_changed:
             await self._reload_ipsec_secrets()
         if pool_changed or listen_changed:

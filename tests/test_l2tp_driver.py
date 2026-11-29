@@ -279,16 +279,19 @@ def test_psk_change_reloads_secrets_without_hard_restart(tmp_path, monkeypatch):
 
 
 def test_listen_addr_change_restarts_xl2tpd(tmp_path, monkeypatch):
-    calls = {'write': 0, 'xl2tpd_force': None}
+    calls = {'write': 0, 'xl2tpd_force': None, 'ensure_restart': []}
 
     async def _count_write(self):
         calls['write'] += 1
+
+    async def _count_ensure(self, **kwargs):
+        calls['ensure_restart'].append(bool(kwargs.get('restart')))
 
     async def _count_xl2tpd(self, **kwargs):
         calls['xl2tpd_force'] = bool(kwargs.get('force_restart'))
 
     monkeypatch.setattr('agent.drivers.l2tp.L2tpDriver._apply_all_configs', _async_none)
-    monkeypatch.setattr('agent.drivers.l2tp.L2tpDriver._ensure_services', _async_none)
+    monkeypatch.setattr('agent.drivers.l2tp.L2tpDriver._ensure_services', _count_ensure)
     monkeypatch.setattr('agent.drivers.l2tp.L2tpDriver._write_stack_configs', _count_write)
     monkeypatch.setattr('agent.drivers.l2tp.L2tpDriver._reload_ipsec_secrets', _async_none)
     monkeypatch.setattr('agent.drivers.l2tp.L2tpDriver._ensure_xl2tpd', _count_xl2tpd)
@@ -302,15 +305,17 @@ def test_listen_addr_change_restarts_xl2tpd(tmp_path, monkeypatch):
 
     async def scenario():
         server = await driver.create_server({'subnet': '10.92.0.0/16', 'name': 'bind'})
+        before = list(calls['ensure_restart'])
         updated = await driver.update_server(server['id'], {
             'templates': {'listen_addr': '203.0.113.10'},
         })
-        return updated
+        return updated, before
 
-    updated = asyncio.run(scenario())
+    updated, before = asyncio.run(scenario())
     assert updated['templates']['listen_addr'] == '203.0.113.10'
     assert calls['write'] == 1
     assert calls['xl2tpd_force'] is True
+    assert calls['ensure_restart'][len(before):] == [True]
 
 
 def test_listen_addr_update_reaches_every_server_template(tmp_path, monkeypatch):
