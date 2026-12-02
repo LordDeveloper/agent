@@ -1029,6 +1029,24 @@ def _show_volume_billing_watch() -> None:
     )
 
 
+def _show_total_client_bandwidth() -> None:
+    from agent.runtime import open_runtime
+    from agent.traffic.service import TrafficService
+
+    runtime = open_runtime()
+    try:
+        bandwidth = run_sync(TrafficService(runtime.store).client_bandwidth(
+            runtime.settings.traffic_sample_interval,
+        ))
+        if bandwidth is None:
+            _print(paint("  Waiting for a fresh traffic sample from the worker.", YELLOW))
+            return
+        _print(kv("Download", f"{bandwidth['download_mbps']:.2f} Mbps", CYAN))
+        _print(kv("Upload", f"{bandwidth['upload_mbps']:.2f} Mbps", GREEN))
+    finally:
+        run_sync(runtime.close())
+
+
 def _stats_menu() -> None:
     while True:
         render_header("Stats")
@@ -1038,6 +1056,7 @@ def _stats_menu() -> None:
                 Choice("online", "Online users", GREEN, "2"),
                 Choice("volume_watch", "Volume billing (live)", YELLOW, "3"),
                 Choice("pending_reset", "Reset pending volume queue", RED, "4"),
+                Choice("bandwidth", "Total client bandwidth", CYAN, "5"),
                 Choice("back", "Back", WHITE, "0"),
             ]
         )
@@ -1045,6 +1064,9 @@ def _stats_menu() -> None:
             return
         if picked == "volume_watch":
             _run_action("Volume billing (live)", _show_volume_billing_watch)
+            continue
+        if picked == "bandwidth":
+            _run_action("Total client bandwidth", _show_total_client_bandwidth)
             continue
         if picked == "pending_reset":
             _run_action("Reset pending queue", _reset_pending_volume_queue)
@@ -1639,7 +1661,7 @@ def _show_mullvad_set_account() -> None:
 
     runtime, service = _mullvad_runtime_service()
     try:
-        current = service.settings()
+        current = run_sync(service.settings())
         preview = current.get("key_preview") or "not set"
         current_addr = str(current.get("address") or "").strip()
         _print(kv("Current key", preview, CYAN))
@@ -1770,7 +1792,7 @@ def _show_mullvad_service_one() -> None:
 def _show_mullvad_auto_fallback() -> None:
     runtime, service = _mullvad_runtime_service()
     try:
-        current = bool(service.settings().get("auto_fallback", True))
+        current = bool(run_sync(service.settings()).get("auto_fallback", True))
         _print(kv("Current", "on" if current else "off", GREEN if current else YELLOW))
         picked = select(
             [

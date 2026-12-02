@@ -18,6 +18,7 @@ log = get_logger("traffic")
 
 AGENT_META_CORE = "__agent__"
 LAST_SAMPLE_META_KEY = "traffic_last_sample_at"
+CLIENT_BANDWIDTH_META_KEY = "traffic_client_bandwidth"
 # clients.incoming/outgoing for these cores store the last core counter, not a cumulative total.
 _CORE_COUNTER_CORES = frozenset({"wireguard", "amnezia", "l2tp", "openvpn"})
 CORE_COUNTER_CURSOR_META_KEY = "traffic_cursor_tracks_core_counter_v3"
@@ -334,6 +335,7 @@ class TrafficService:
             core_snapshots,
             owners,
             registry,
+            complete=len(core_snapshots) == len(cores),
         )
         sqlite_ms = int((time.monotonic() - sqlite_started) * 1000)
         core_timings["_sqlite_ms"] = sqlite_ms
@@ -416,10 +418,15 @@ class TrafficService:
         core_snapshots: list[tuple[str, Any, int]],
         owners: dict[tuple[str, str], str],
         registry: CoreRegistry,
+        *,
+        complete: bool = True,
     ) -> tuple[dict[str, int], dict[str, int]]:
         from agent.auth_scope import DEFAULT_SCOPE
 
         sampled_at = datetime.now(timezone.utc).isoformat()
+        previous = await self.store.get_meta(AGENT_META_CORE, CLIENT_BANDWIDTH_META_KEY)
+        core_keys = sorted(key for key, _, _ in core_snapshots)
+        totals: dict[str, tuple[int, int]] = {}
         grouped: dict[str, list[dict[str, Any]]] = {}
         for core_key, snapshot, _snapshot_ms in core_snapshots:
             for sample in self._usage_rows(core_key, snapshot):
@@ -473,10 +480,13 @@ class TrafficService:
                     if alias_text:
                         cursor_keys.add((core, alias_text))
 
+            deltas = (0, 0)
+
             def plan(
                 cursors: dict[tuple[str, str], tuple[int, int]],
                 samples: list[dict[str, Any]] = group,
             ) -> dict[str, Any]:
+                nonlocal deltas
                 body = self._plan_sample(
                     samples,
                     cursors,
@@ -484,6 +494,8 @@ class TrafficService:
                     xray_reset_stats=xray_reset,
                     anchor_core_counters=anchor,
                 )
+                chunks = body["chunk_inserts"]
+                deltas = (sum(row["incoming"] for row in chunks), sum(row["outgoing"] for row in chunks))
                 body["meta"] = (AGENT_META_CORE, LAST_SAMPLE_META_KEY, sampled_at)
                 return body
 
@@ -496,14 +508,38 @@ class TrafficService:
                     return_sqlite_timing=True,
                 )
             except Exception:
+                complete = False
                 log.exception("traffic merged sqlite commit failed scope=%s", scope)
                 continue
+            totals[scope] = deltas
             committed = True
             for key in merged_stats:
                 merged_stats[key] += int(stats.get(key, 0))
             if isinstance(detail, dict):
                 for key in sqlite_detail:
                     sqlite_detail[key] += int(detail.get(key, 0))
+
+        elapsed = 0.0
+        if complete and isinstance(previous, dict) and previous.get("complete") and previous.get("cores") == core_keys:
+            try:
+                elapsed = (
+                    datetime.fromisoformat(sampled_at) - datetime.fromisoformat(previous["sampled_at"])
+                ).total_seconds()
+            except (KeyError, TypeError, ValueError):
+                pass
+        interval = float(getattr(registry.settings, "traffic_sample_interval", 5.0) or 5.0)
+        try:
+            await self.store.set_meta(AGENT_META_CORE, CLIENT_BANDWIDTH_META_KEY, {
+                "sampled_at": sampled_at,
+                "complete": complete,
+                "cores": core_keys,
+                "scopes": {
+                    scope: [down * 8 / elapsed / 1e6, up * 8 / elapsed / 1e6]
+                    for scope, (down, up) in totals.items()
+                } if 0 < elapsed <= max(15.0, interval * 3) else None,
+            })
+        except Exception:
+            log.exception("traffic bandwidth snapshot could not be stored")
 
         if not committed:
             return (
@@ -1729,6 +1765,24 @@ class TrafficService:
             if label and label not in seen:
                 seen.add(label)
                 await self.reset_client(core, label)
+
+    async def client_bandwidth(self, interval_s: float, *, scope: str | None = None) -> dict[str, float] | None:
+        snapshot = await self.store.get_meta(AGENT_META_CORE, CLIENT_BANDWIDTH_META_KEY)
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("scopes"), dict):
+            return None
+
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(snapshot["sampled_at"])).total_seconds()
+        if age > max(15.0, interval_s * 3):
+            return None
+
+        scopes = snapshot["scopes"]
+        if scope is None:
+            down = sum(row[0] for row in scopes.values())
+            up = sum(row[1] for row in scopes.values())
+        else:
+            down, up = scopes.get(scope, (0.0, 0.0))
+
+        return {"download_mbps": down, "upload_mbps": up}
 
     async def last_sample_age_ms(self) -> int | None:
         return await self._worker_lag_ms()

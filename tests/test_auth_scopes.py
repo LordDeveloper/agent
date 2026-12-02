@@ -69,6 +69,11 @@ async def test_each_token_keeps_its_own_pending_queue(store):
         assert snapshot["pending_bytes"] == 500
         assert [row["panel_node_id"] for row in snapshot["top_pending"]] == ["region-node"]
         assert "scope" not in snapshot["top_pending"][0]
+        bandwidth = snapshot["client_bandwidth"]
+        assert bandwidth["download_mbps"] > 0
+        assert bandwidth["upload_mbps"] == 0
+        all_clients = await traffic.client_bandwidth(5)
+        assert all_clients["download_mbps"] > bandwidth["download_mbps"]
         assert (await stats_volume_billing(
             limit=100, registry=SimpleNamespace(settings=AgentSettings()), traffic=traffic,
         ))["pending_bytes"] == 500

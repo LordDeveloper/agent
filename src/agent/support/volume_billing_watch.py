@@ -244,6 +244,7 @@ async def collect_volume_billing_snapshot(
             pending_last_touch = touch
 
     snapshot_body: dict[str, Any] = {
+        "client_bandwidth": await traffic.client_bandwidth(float(settings.traffic_sample_interval or 5.0), scope=scope),
         "pending_clients": len(chunks_by_client) or len(rows),
         "pending_chunks": pending_chunk_count,
         "pending_bytes": pending_bytes,
