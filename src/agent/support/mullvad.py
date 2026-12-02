@@ -694,6 +694,7 @@ class MullvadService:
             "address": address,
             "has_private_key": bool(private_key),
             "key_preview": mask_key(private_key),
+            "legacy_label": row.get("label"),
             "accounts": [
                 {"id": account_id, "label": account["label"], "address": account["address"],
                  "key_preview": mask_key(account["private_key"])}
@@ -730,19 +731,35 @@ class MullvadService:
                 raise AgentError("VALIDATION_ERROR", "Unknown Mullvad account", 422)
             targets = None
             propagate = True
-            if action == "add":
+            if action in {"add", "edit"}:
                 label = str(operation.get("label") or "").strip()
                 key = str(operation.get("private_key") or "").strip()
                 address = normalize_tunnel_address(operation.get("address"))
                 if not label or len(label) > 80 or not _WG_KEY_RE.fullmatch(key) or not address:
                     raise AgentError("VALIDATION_ERROR", "Label, WireGuard key and tunnel address are required", 422)
+                account = {"label": label, "private_key": key, "address": address}
                 accounts = registry["accounts"]
-                accounts[uuid.uuid4().hex] = {"label": label, "private_key": key, "address": address}
-                legacy = await self.store.get_doc(CORE, KIND_SETTINGS, SETTINGS_ID) or {}
-                if len(accounts) == 1 and not (legacy.get("private_key") and legacy.get("address")):
-                    registry["default"] = next(iter(accounts))
+                if action == "add":
+                    new_id = uuid.uuid4().hex
+                    accounts[new_id] = account
+                    legacy = await self.store.get_doc(CORE, KIND_SETTINGS, SETTINGS_ID) or {}
+                    if len(accounts) == 1 and not (legacy.get("private_key") and legacy.get("address")):
+                        registry["default"] = new_id
+                    else:
+                        propagate = False
                 else:
-                    propagate = False
+                    if account_id is None:
+                        legacy = await self.store.get_doc(CORE, KIND_SETTINGS, SETTINGS_ID) or {}
+                        if not legacy.get("private_key"):
+                            raise AgentError("NOT_FOUND", "Mullvad account not found", 404)
+                        await self.store.put_doc(CORE, KIND_SETTINGS, SETTINGS_ID, {**legacy, **account})
+                    else:
+                        accounts[account_id] = account
+                    targets = set()
+                    for binding in await self.bindings():
+                        iface = normalize_exit_interface(binding.get("iface"))
+                        if iface and (registry["tunnels"].get(iface) or registry["default"]) == account_id:
+                            targets.add(iface)
             elif action == "default":
                 if account_id is None:
                     legacy = await self.store.get_doc(CORE, KIND_SETTINGS, SETTINGS_ID) or {}
@@ -842,6 +859,7 @@ class MullvadService:
             and address is None
         ):
             payload = {
+                **current,
                 "private_key": key,
                 "address": str(current.get("address") or "").strip(),
                 "relay_metric": metric,
@@ -860,6 +878,7 @@ class MullvadService:
             addr = normalize_tunnel_address(addr)
 
         payload = {
+            **current,
             "private_key": key,
             "address": addr,
             "relay_metric": metric,

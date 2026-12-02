@@ -255,9 +255,21 @@ def test_default_mullvad_account_preserves_explicit_tunnel_account(tmp_path: Pat
         assert settings_for("de")["PrivateKey"] == dedicated_key
         assert settings_for("de")["Address"] == "10.64.0.4/32"
 
+        rotated_key = "K" * 42 + "A="
+        edited = await svc.manage_account({
+            "action": "edit", "account_id": shared_id, "label": "Rotated",
+            "private_key": rotated_key, "address": "10.64.0.5/32",
+        })
+        assert edited["default_account_id"] == shared_id
+        assert edited["accounts"][0]["label"] == "Rotated"
+        assert edited["propagated"]["updated"] == ["usa"]
+        assert settings_for("usa")["PrivateKey"] == rotated_key
+        assert settings_for("de")["PrivateKey"] == dedicated_key
+        assert (await svc._account_registry())["accounts"][shared_id]["private_key"] == rotated_key
+
         await svc.manage_account({"action": "assign", "iface": "de", "account_id": None})
-        assert settings_for("de")["PrivateKey"] == default_key
-        assert settings_for("de")["Address"] == "10.64.0.3/32"
+        assert settings_for("de")["PrivateKey"] == rotated_key
+        assert settings_for("de")["Address"] == "10.64.0.5/32"
 
     run_sync(scenario())
 
