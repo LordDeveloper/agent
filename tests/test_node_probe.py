@@ -30,6 +30,17 @@ def test_probe_region_nodes_publishes_each_finished_row():
     assert result['summary'] == {'total': 2, 'passed': 2, 'failed': 0}
 
 
+def test_single_node_ping_uses_the_selected_interface():
+    with patch.object(node_probe, '_iface_ping_ms', return_value=17) as ping:
+        result = asyncio.run(node_probe.ping_region_node(
+            {'exit_interface': 'de', 'exit_ipv4': '10.64.0.2', 'outbound_tag': 'egress-de'},
+            [],
+        ))
+
+    assert result == 17
+    ping.assert_awaited_once_with('de', runner=None)
+
+
 def test_probe_targets_prefer_literal_ip():
     assert PROBE_TARGETS[0][0].startswith('http://1.1.1.1')
     assert PROBE_TARGETS[1][0].startswith('http://1.0.0.1')

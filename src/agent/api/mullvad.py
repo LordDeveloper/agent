@@ -234,6 +234,13 @@ async def mullvad_status(request: Request, probe: bool = False):
     return {"success": True, **payload}
 
 
+@router.get("/settings")
+async def mullvad_settings_read(request: Request):
+    settings = await _service(request).settings()
+    settings.pop("private_key", None)
+    return {"success": True, "settings": settings}
+
+
 @router.post("/settings")
 async def mullvad_settings(body: dict[str, Any], request: Request):
     try:
@@ -264,9 +271,13 @@ async def mullvad_settings(body: dict[str, Any], request: Request):
                     kwargs["auto_fallback"] = False
                 else:
                     raise AgentError("VALIDATION_ERROR", "auto_fallback must be true/false", 422)
-        if not kwargs:
-            raise AgentError("VALIDATION_ERROR", "No settings provided", 422)
-        payload = await _service(request).save_settings(**kwargs)
+        account_operation = body.get("account_operation")
+        if isinstance(account_operation, dict) and not kwargs:
+            payload = await _service(request).manage_account(account_operation)
+        elif kwargs and account_operation is None:
+            payload = await _service(request).save_settings(**kwargs)
+        else:
+            raise AgentError("VALIDATION_ERROR", "Invalid Mullvad settings operation", 422)
     except AgentError as exc:
         raise_agent_error(exc.code, exc.message, exc.status)
     propagated = payload.pop("propagated", None) if isinstance(payload, dict) else None

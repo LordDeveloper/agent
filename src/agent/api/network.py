@@ -279,6 +279,15 @@ def _schedule_probe_job(
     task.add_done_callback(_probe_tasks.discard)
 
 
+@router.post("/nodes/ping")
+async def ping_region_node(body: dict[str, Any], request: Request):
+    from agent.support.node_probe import ping_region_node as measure_ping
+
+    tag = str(body.get("outbound_tag") or "").strip()
+    outbounds = await _load_probe_outbounds(request.app.state.registry) if tag else []
+    return {"success": True, "latency_ms": await measure_ping(body, outbounds)}
+
+
 @router.post("/nodes/probe")
 async def probe_region_nodes(body: dict[str, Any], request: Request):
     nodes = body.get("nodes") or []

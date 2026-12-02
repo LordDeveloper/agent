@@ -1075,6 +1075,33 @@ async def probe_outbound_tag(
     return {'ok': False, 'message': f'{protocol} outbound cannot be tested', 'protocol': protocol}
 
 
+async def ping_region_node(
+    node: dict[str, Any],
+    outbounds: list[dict[str, Any]],
+    *,
+    runner: Runner | None = None,
+) -> int | None:
+    from agent.support.peer_egress import normalize_exit_interface
+
+    iface = normalize_exit_interface(node.get("exit_interface"))
+    source = str(node.get("exit_ipv4") or "").strip()
+    if iface or _looks_like_ip(source):
+        return await _iface_ping_ms(iface or source, runner=runner)
+
+    outbound = _find_outbound(str(node.get("outbound_tag") or ""), outbounds)
+    if not outbound:
+        return None
+    bind = _resolve_bind_interface(outbound)
+    endpoint = _outbound_server(outbound)
+    if endpoint:
+        address = await _resolve_ipv4(endpoint[0])
+        if address:
+            return await _run_ping_ms(address, interface=bind or None, runner=runner)
+    if bind:
+        return await _iface_ping_ms(bind, runner=runner)
+    return None
+
+
 async def probe_region_node(
     *,
     node_id: int | str,

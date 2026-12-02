@@ -110,6 +110,11 @@ paths:
     post: { summary: Ensure AdGuard Home ads filter is enabled }
   /network/ads-block/disable:
     post: { summary: Disable AdGuard Home ads filter }
+  /network/nodes/ping:
+    post: { summary: Measure latency for one region node }
+  /mullvad/settings:
+    get: { summary: Read Mullvad settings and masked account details }
+    post: { summary: Update Mullvad settings or manage tunnel account assignments }
   /network/nodes/probe:
     post: { summary: Probe region node egress connectivity }
 

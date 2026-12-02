@@ -215,6 +215,53 @@ def test_save_settings_propagates_private_key_to_bound_ifaces(tmp_path: Path, mo
     assert parsed["interface"]["Address"] == "10.64.0.2/32"
 
 
+def test_default_mullvad_account_preserves_explicit_tunnel_account(tmp_path: Path, monkeypatch):
+    svc = _service(tmp_path)
+    default_key = "H" * 42 + "A="
+    dedicated_key = "J" * 42 + "A="
+    config_dir = tmp_path / "wg"
+    for iface, relay in (("de", RELAYS[0]), ("usa", RELAYS[2])):
+        (config_dir / f"{iface}.conf").write_text(
+            dump_wg_conf({
+                "interface": {"PrivateKey": PRIV, "Address": "10.64.0.2/32"},
+                "peers": [{"PublicKey": relay["pubkey"], "Endpoint": f'{relay["ipv4_addr_in"]}:51820'}],
+            }),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(svc, "_sync_iface", lambda *_args: None)
+
+    async def scenario():
+        await svc.refresh_bindings()
+        first = await svc.manage_account({
+            "action": "add", "label": "Shared", "private_key": default_key, "address": "10.64.0.3/32",
+        })
+        second = await svc.manage_account({
+            "action": "add", "label": "Germany", "private_key": dedicated_key, "address": "10.64.0.4/32",
+        })
+        shared_id = first["accounts"][0]["id"]
+        dedicated_id = second["accounts"][1]["id"]
+        assert second["default_account_id"] is None
+        assert all("private_key" not in account for account in second["accounts"])
+
+        await svc.manage_account({"action": "assign", "iface": "de", "account_id": dedicated_id})
+        selected = await svc.manage_account({"action": "default", "account_id": shared_id})
+        assert selected["tunnel_accounts"] == {"de": dedicated_id}
+        assert selected["propagated"]["updated"] == ["usa"]
+
+        def settings_for(iface):
+            return parse_wg_conf((config_dir / f"{iface}.conf").read_text(encoding="utf-8"))["interface"]
+
+        assert settings_for("usa")["PrivateKey"] == default_key
+        assert settings_for("de")["PrivateKey"] == dedicated_key
+        assert settings_for("de")["Address"] == "10.64.0.4/32"
+
+        await svc.manage_account({"action": "assign", "iface": "de", "account_id": None})
+        assert settings_for("de")["PrivateKey"] == default_key
+        assert settings_for("de")["Address"] == "10.64.0.3/32"
+
+    run_sync(scenario())
+
+
 def test_apply_relay_keeps_conf_private_key(tmp_path: Path, monkeypatch):
     settings_key = "J" * 42 + "A="
     svc = _service(tmp_path)
