@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, Query, Request
 
 from agent.asyncutil import maybe_await
+from agent.auth_scope import current_scope
 from agent.errors import AgentError, raise_agent_error
 from agent.registry import CoreRegistry
 from agent.routing import resolve_core_key
@@ -157,6 +158,29 @@ async def stats_clients_traffic(registry: CoreRegistry = Depends(get_registry)):
         return await _live_payload(registry)
     except AgentError as exc:
         raise_agent_error(exc.code, exc.message, exc.status)
+
+
+@router.get("/stats/volume-billing")
+async def stats_volume_billing(
+    limit: int = Query(100, ge=1, le=100),
+    registry: CoreRegistry = Depends(get_registry),
+    traffic: TrafficService = Depends(get_traffic),
+):
+    """Read the current token's billing queue without reserving or acknowledging traffic."""
+    from agent.support.volume_billing_watch import _load_sample_timing, collect_volume_billing_snapshot
+
+    snapshot = await collect_volume_billing_snapshot(
+        traffic, registry.settings, pending_limit=limit, scope=current_scope(),
+    )
+    timing = _load_sample_timing(snapshot.pop("sample_timing", None))
+    snapshot["sample_timing"] = {
+        key: timing[key]
+        for key in ("parallel_snapshot_ms", "cycle_ms", "sqlite_ms", "_sqlite_ms")
+        if isinstance(timing.get(key), (int, float))
+    }
+    for row in snapshot["top_pending"]:
+        row.pop("scope", None)
+    return {"success": True, **snapshot}
 
 
 @router.get("/stats/clients/traffic/pending")

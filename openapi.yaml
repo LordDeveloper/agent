@@ -30,6 +30,8 @@ paths:
   /cores/{core}/restart:
     post:
       summary: Restart core
+  /stats/volume-billing:
+    get: { summary: Read the authenticated token’s pending volume billing metrics }
   /stats/online:
     get:
       summary: Online users

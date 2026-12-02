@@ -181,15 +181,21 @@ async def collect_volume_billing_snapshot(
     *,
     pending_limit: int = 0,
     registry: CoreRegistry | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
     rows = await traffic.store.list_traffic_pending_all_scopes()
-    panel_id_by_stored: dict[tuple[str, str], str] = {}
+    if scope is not None:
+        rows = [row for row in rows if row.get("scope") == scope]
+    panel_id_by_stored: dict[tuple[str, str, str], str] = {}
     for ident in await traffic.store.list_traffic_identity_all_scopes():
+        identity_scope = str(ident.get("scope") or "")
+        if scope is not None and identity_scope != scope:
+            continue
         core_name = str(ident.get("core") or "").strip()
         alias = str(ident.get("alias") or "").strip()
         canonical = str(ident.get("canonical_key") or "").strip()
         if core_name and alias and canonical:
-            panel_id_by_stored[(core_name, alias)] = canonical
+            panel_id_by_stored[(identity_scope, core_name, alias)] = canonical
     chunks_by_client: dict[tuple[str, str, str], int] = {}
     pending_bytes = 0
     pending_chunk_count = 0
@@ -302,7 +308,7 @@ async def collect_volume_billing_snapshot(
         scope_name = str(row.get("scope") or "")
         core = str(row.get("core") or "")
         client_key = str(row.get("client_key") or "")
-        panel_node_id = panel_id_by_stored.get((core, client_key), client_key)
+        panel_node_id = panel_id_by_stored.get((scope_name, core, client_key), client_key)
         down_bps, up_bps = _client_bitrate(
             chunks_by_key.get((scope_name, core, client_key), []),
             interval_s=interval_s,

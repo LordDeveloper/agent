@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+from agent.api.stats import stats_volume_billing
+from agent.config import AgentSettings
 from agent.auth_scope import filter_visible, set_current_scope, set_request_isolation
 from agent.database.models.client import Client
 from agent.models import ClientUsageModel, InboundUsageModel, UsageSnapshotModel
@@ -56,6 +60,20 @@ async def test_each_token_keeps_its_own_pending_queue(store):
     region_users = (await traffic.pending_payload())["users"]
     assert region_users["region-node"]["downlink"] == 500
     assert "primary-node" not in region_users
+
+    try:
+        snapshot = await stats_volume_billing(
+            limit=100, registry=SimpleNamespace(settings=AgentSettings()), traffic=traffic,
+        )
+        assert snapshot["pending_clients"] == 1
+        assert snapshot["pending_bytes"] == 500
+        assert [row["panel_node_id"] for row in snapshot["top_pending"]] == ["region-node"]
+        assert "scope" not in snapshot["top_pending"][0]
+        assert (await stats_volume_billing(
+            limit=100, registry=SimpleNamespace(settings=AgentSettings()), traffic=traffic,
+        ))["pending_bytes"] == 500
+    finally:
+        set_current_scope("default")
 
 
 async def test_each_token_owns_its_interfaces_and_xray_inbounds(store):
