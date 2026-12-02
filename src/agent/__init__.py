@@ -1,3 +1,3 @@
 """Netinja node agent."""
 
-__version__ = "0.4.300"
+__version__ = "0.4.301"
