@@ -183,14 +183,10 @@ async def collect_volume_billing_snapshot(
     registry: CoreRegistry | None = None,
     scope: str | None = None,
 ) -> dict[str, Any]:
-    rows = await traffic.store.list_traffic_pending_all_scopes()
-    if scope is not None:
-        rows = [row for row in rows if row.get("scope") == scope]
+    rows = await traffic.store.list_traffic_pending_all_scopes(scope=scope)
     panel_id_by_stored: dict[tuple[str, str, str], str] = {}
-    for ident in await traffic.store.list_traffic_identity_all_scopes():
+    for ident in await traffic.store.list_traffic_identity_all_scopes(scope=scope):
         identity_scope = str(ident.get("scope") or "")
-        if scope is not None and identity_scope != scope:
-            continue
         core_name = str(ident.get("core") or "").strip()
         alias = str(ident.get("alias") or "").strip()
         canonical = str(ident.get("canonical_key") or "").strip()

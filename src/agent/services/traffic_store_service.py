@@ -262,8 +262,8 @@ class TrafficStoreService:
             )
         return rows
 
-    async def list_traffic_pending_all_scopes(self) -> list[dict[str, Any]]:
-        """Every unacked client, including rows filed under other auth-token scopes."""
+    async def list_traffic_pending_all_scopes(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        """Read unacknowledged totals, optionally restricted to one auth-token scope."""
         async with self._runtime.reading() as session:
             if _sqlite(session):
                 summed = (
@@ -271,42 +271,42 @@ class TrafficStoreService:
                         text(
                             "SELECT scope, core, client_key, incoming, outgoing, chunk_count "
                             "FROM traffic_pending_client WHERE chunk_count > 0"
-                        )
+                            + (" AND scope = :scope" if scope is not None else "")
+                        ),
+                        {"scope": scope} if scope is not None else {},
                     )
                 ).all()
             else:
-                summed = (
-                    await session.execute(
-                        select(
-                            TrafficPendingClient.scope,
-                            TrafficPendingClient.core,
-                            TrafficPendingClient.client_key,
-                            TrafficPendingClient.incoming,
-                            TrafficPendingClient.outgoing,
-                            TrafficPendingClient.chunk_count,
-                        ).where(TrafficPendingClient.chunk_count > 0)
-                    )
-                ).all()
+                query = select(
+                    TrafficPendingClient.scope,
+                    TrafficPendingClient.core,
+                    TrafficPendingClient.client_key,
+                    TrafficPendingClient.incoming,
+                    TrafficPendingClient.outgoing,
+                    TrafficPendingClient.chunk_count,
+                ).where(TrafficPendingClient.chunk_count > 0)
+                if scope is not None:
+                    query = query.where(TrafficPendingClient.scope == scope)
+                summed = (await session.execute(query)).all()
             pending: dict[tuple[str, str, str], dict[str, int]] = {}
-            for scope, core, client_key, incoming, outgoing, chunk_count in summed:
-                pending[(str(scope), str(core), str(client_key))] = {
+            for row_scope, core, client_key, incoming, outgoing, chunk_count in summed:
+                pending[(str(row_scope), str(core), str(client_key))] = {
                     "delta_incoming": int(incoming or 0),
                     "delta_outgoing": int(outgoing or 0),
                     "chunk_count": int(chunk_count or 0),
                 }
-            legacy = (
-                await session.execute(
-                    select(
-                        TrafficPending.scope,
-                        TrafficPending.core,
-                        TrafficPending.client_key,
-                        TrafficPending.delta_incoming,
-                        TrafficPending.delta_outgoing,
-                    )
-                )
-            ).all()
-            for scope, core, client_key, delta_in, delta_out in legacy:
-                key = (str(scope), str(core), str(client_key))
+            legacy_query = select(
+                TrafficPending.scope,
+                TrafficPending.core,
+                TrafficPending.client_key,
+                TrafficPending.delta_incoming,
+                TrafficPending.delta_outgoing,
+            )
+            if scope is not None:
+                legacy_query = legacy_query.where(TrafficPending.scope == scope)
+            legacy = (await session.execute(legacy_query)).all()
+            for row_scope, core, client_key, delta_in, delta_out in legacy:
+                key = (str(row_scope), str(core), str(client_key))
                 if key in pending:
                     continue
                 incoming = int(delta_in or 0)
@@ -333,18 +333,17 @@ class TrafficStoreService:
             )
         return rows
 
-    async def list_traffic_identity_all_scopes(self) -> list[dict[str, Any]]:
+    async def list_traffic_identity_all_scopes(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        query = select(
+            TrafficIdentity.scope,
+            TrafficIdentity.core,
+            TrafficIdentity.alias,
+            TrafficIdentity.canonical_key,
+        ).order_by(TrafficIdentity.scope, TrafficIdentity.core, TrafficIdentity.alias)
+        if scope is not None:
+            query = query.where(TrafficIdentity.scope == scope)
         async with self._runtime.reading() as session:
-            rows = (
-                await session.execute(
-                    select(
-                        TrafficIdentity.scope,
-                        TrafficIdentity.core,
-                        TrafficIdentity.alias,
-                        TrafficIdentity.canonical_key,
-                    ).order_by(TrafficIdentity.scope, TrafficIdentity.core, TrafficIdentity.alias)
-                )
-            ).all()
+            rows = (await session.execute(query)).all()
             return [
                 {
                     "scope": scope,

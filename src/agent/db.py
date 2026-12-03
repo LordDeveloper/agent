@@ -259,11 +259,11 @@ class Store:
     async def list_traffic_pending(self) -> list[dict[str, Any]]:
         return await self._traffic.list_traffic_pending()
 
-    async def list_traffic_pending_all_scopes(self) -> list[dict[str, Any]]:
-        return await self._traffic.list_traffic_pending_all_scopes()
+    async def list_traffic_pending_all_scopes(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        return await self._traffic.list_traffic_pending_all_scopes(scope=scope)
 
-    async def list_traffic_identity_all_scopes(self) -> list[dict[str, Any]]:
-        return await self._traffic.list_traffic_identity_all_scopes()
+    async def list_traffic_identity_all_scopes(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        return await self._traffic.list_traffic_identity_all_scopes(scope=scope)
 
     async def list_recent_pending_chunks(
         self,
