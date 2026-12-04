@@ -10,6 +10,7 @@ from agent.audit import AuditLog
 from agent.auth import verify_auth
 from agent.config import load_settings
 from agent.db import Store
+from agent.api.agent_update import router as agent_update_router
 from agent.api.cores import router as cores_router
 from agent.api.documents import router as documents_router
 from agent.api.stats import router as stats_router
@@ -121,6 +122,7 @@ def create_app(env_file: str | None = None) -> FastAPI:
     app.include_router(documents_router, prefix="/api/v1", dependencies=auth)
     app.include_router(stats_router, prefix="/api/v1", dependencies=auth)
     app.include_router(status_router, prefix="/api/v1", dependencies=auth)
+    app.include_router(agent_update_router, prefix="/api/v1", dependencies=auth)
 
     # Core APIs are always mounted; ENABLED_CORES only marks preferred cores in health.
     app.include_router(xray_router, prefix="/api/v1", dependencies=auth)

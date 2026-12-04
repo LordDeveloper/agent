@@ -488,7 +488,7 @@ def perform_update(
             "asset": release.asset_name,
         }
 
-    with tempfile.TemporaryDirectory(prefix="agent-update-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=".agent-update-", dir=binary.parent) as tmp:
         download_path = Path(tmp) / release.asset_name
         run_sync(download_release_asset(release, download_path, token=token))
         apply_binary(download_path, binary)

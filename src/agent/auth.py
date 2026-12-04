@@ -53,6 +53,7 @@ async def verify_auth(
 
         if bearer and bearer.credentials:
             if token and bearer.credentials == token:
+                request.state.host_authenticated = True
                 set_current_scope(DEFAULT_SCOPE)
                 set_request_isolation(True)
                 _clear_failures(client_key)
@@ -70,6 +71,7 @@ async def verify_auth(
 
         if basic and settings.auth_username and settings.auth_password:
             if basic.username == settings.auth_username and basic.password == settings.auth_password:
+                request.state.host_authenticated = True
                 set_current_scope(DEFAULT_SCOPE)
                 set_request_isolation(True)
                 _clear_failures(client_key)
