@@ -12,6 +12,8 @@ def test_blank_listen_addr_keeps_every_interface():
     assert 'port = 1701\n' in conf
     ipsec = render_ipsec_conf([], templates={})
     assert '    left=%any\n' in ipsec
+    assert '    uniqueids=never\n' in ipsec
+    assert '    mobike=no\n' in ipsec
 
 
 def test_listen_addr_is_written_to_xl2tpd_and_ipsec():

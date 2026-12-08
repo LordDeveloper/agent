@@ -1,7 +1,7 @@
 [Unit]
 Description=Netinja node agent API
-After=network-online.target agent-worker.service
-Wants=network-online.target agent-worker.service
+After=network-online.target agent-worker.service netinja-host-addresses.service
+Wants=network-online.target agent-worker.service netinja-host-addresses.service
 # Migrations run in agent-worker; it must reach READY before this unit starts (Type=notify).
 Requires=agent-worker.service
 

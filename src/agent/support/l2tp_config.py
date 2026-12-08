@@ -329,7 +329,8 @@ def render_ipsec_conf(
     lines = [
         '# Managed by Netinja Agent',
         'config setup',
-        '    uniqueids=no',
+        # Same PSK / same NAT must not replace the first IKE SA.
+        '    uniqueids=never',
         '    charondebug="ike 0, knl 0, cfg 0"',
         '',
         'conn L2TP-PSK',
@@ -342,6 +343,7 @@ def render_ipsec_conf(
         '    right=%any',
         '    rightprotoport=17/%any',
         f'    forceencaps={force}',
+        '    mobike=no',
         f'    ike={tpl["ipsec_ike"]}',
         f'    esp={tpl["ipsec_esp"]}',
         '    rekey=no',

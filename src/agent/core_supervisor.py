@@ -93,6 +93,14 @@ async def _refresh_boot_egress(settings, registry, logger: logging.Logger) -> No
 
     store = getattr(registry, "store", None)
     data_dir = getattr(settings, "data_dir", None)
+    try:
+        from agent.support.host_address_persist import restore_persisted_addresses
+
+        restored = await restore_persisted_addresses()
+        if restored:
+            logger.info("supervisor restored %s manual-node address(es)", len(restored))
+    except Exception as exc:
+        logger.warning("supervisor manual-node address restore failed: %s", exc)
     if store is None or not data_dir:
         return
     try:

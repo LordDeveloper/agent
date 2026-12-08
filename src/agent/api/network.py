@@ -9,6 +9,7 @@ from agent.db import Store
 from agent.errors import AgentError, raise_agent_error
 from agent.logutil import get_logger
 from agent.support.peer_egress import all_desired_rules_from_store, all_tunnel_interface_names, repair_peer_egress
+from agent.support.host_address_persist import remember_host_address, replace_host_addresses
 from agent.support.host_interfaces import add_interface_address, list_host_interfaces
 from agent.support.public_source_pin import remember_address
 
@@ -40,8 +41,35 @@ async def network_add_interface_address(request: Request):
         )
     except ValueError as exc:
         raise_agent_error("VALIDATION_ERROR", str(exc), 422)
+    await remember_host_address(result["interface"], result["address"], int(result.get("prefix") or 32))
     await remember_address(result["address"], preserve_only=True)
+    await _route_manual_address(result["address"])
     return {"success": True, **result}
+
+
+@router.put("/interfaces/addresses")
+async def network_sync_interface_addresses(request: Request):
+    """Replace the manual-node address set from the panel database."""
+    body = await request.json()
+    if not isinstance(body, dict):
+        body = {}
+    rows = body.get("addresses")
+    if not isinstance(rows, list):
+        raise_agent_error("VALIDATION_ERROR", "addresses must be an array", 422)
+    try:
+        result = await replace_host_addresses(rows)
+    except ValueError as exc:
+        raise_agent_error("VALIDATION_ERROR", str(exc), 422)
+    return {"success": True, **result}
+
+
+async def _route_manual_address(address: str) -> None:
+    try:
+        from agent.support.xray_exit_bind import ensure_source_address_route
+
+        await ensure_source_address_route(address)
+    except Exception:
+        log.exception("manual node source route failed address=%s", address)
 
 
 @router.get("/ads-block")

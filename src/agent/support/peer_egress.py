@@ -560,6 +560,7 @@ async def ensure_peer_source_pins(
     *,
     runner: Runner | None = None,
     rules: list[dict[str, str | int]] | None = None,
+    force: bool = False,
 ) -> None:
     """SNAT WireGuard/Amnezia/L2TP/OpenVPN sources before the host MASQUERADE.
 
@@ -572,7 +573,7 @@ async def ensure_peer_source_pins(
     await _install_peer_source_pins(rows, runner=run)
     from agent.support.public_source_pin import replace_peers
 
-    await replace_peers(rows, runner=run)
+    await replace_peers(rows, runner=run, force=force)
     marker = await store.get_doc("network", _STATE_KIND, "pin") or {}
     if int(marker.get("generation") or 0) == _PIN_GENERATION:
         return
@@ -2055,7 +2056,7 @@ async def reconcile_core_egress(
         cache.counts["sysctl_write"],
     )
     try:
-        await ensure_peer_source_pins(store, runner=runner)
+        await ensure_peer_source_pins(store, runner=runner, force=force)
     except Exception:
         log.exception("peer source pin failed")
     try:

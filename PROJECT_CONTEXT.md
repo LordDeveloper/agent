@@ -48,6 +48,15 @@ When a single grouped call exists, use it. Xray renewal baselines come from `sta
 - writing one shared systemd unit file (`daemon-reload`) before per-instance enables
 - anything that holds `self._inbound_lock` for the same Xray tag
 
+## Manual-node source pins
+
+An unchanged panel sync must not replay the source-pin script or clear conntrack.
+Only sources whose mark or SNAT target changed (including additions/removals) need their NAT state cleared.
+The generated boot script must never clear every peer's connections.
+Boot restoration and explicit egress repair force-install saved rules even when the persisted settings match.
+Serialize pin read/modify/apply operations: addresses and peer SNAT share one state file and one script.
+Apply source rules and set updates together with `nft -f`; persist the applied state only after success so failures can be retried.
+
 ## When you add a feature
 
 1. If it talks to a process, socket, or disk that can block, it is `async def`.

@@ -121,6 +121,53 @@ async def add_interface_address(
     }
 
 
+async def remove_interface_address(
+    name: str,
+    address: str,
+    *,
+    prefix: int = 32,
+    runner: Runner | None = None,
+) -> dict[str, Any]:
+    """Drop a previously added public IPv4. Missing addresses are not an error."""
+    iface = str(name or "").strip()
+    ip = str(address or "").strip()
+    if not iface or not _safe_iface_name(iface):
+        raise ValueError("interface name is invalid")
+    if not _is_public_ipv4(ip):
+        raise ValueError("address must be a public IPv4")
+    if prefix < 1 or prefix > 32:
+        raise ValueError("prefix is invalid")
+
+    if runner is None and not shutil.which("ip"):
+        return {
+            "removed": False,
+            "interface": iface,
+            "address": ip,
+            "prefix": prefix,
+        }
+
+    result = await execute(
+        runner,
+        ["ip", "addr", "del", f"{ip}/{prefix}", "dev", iface],
+        check=False,
+        timeout=10,
+    )
+    code = int(getattr(result, "returncode", 1) or 0)
+    stderr = str(getattr(result, "stderr", None) or "").strip().lower()
+    gone = code == 0 or any(
+        token in stderr for token in ("cannot find", "not found", "no such", "cannot assign")
+    )
+    if not gone:
+        raise ValueError(stderr or f"ip addr del failed ({code})")
+
+    return {
+        "removed": code == 0,
+        "interface": iface,
+        "address": ip,
+        "prefix": prefix,
+    }
+
+
 def _safe_iface_name(name: str) -> bool:
     if not name or len(name) > 15:
         return False
