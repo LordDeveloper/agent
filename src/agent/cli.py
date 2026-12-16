@@ -1058,7 +1058,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bbr_enable = bbr_sub.add_parser("enable", help="Enable BBR (install prerequisites if needed)")
     p_bbr_enable.set_defaults(func=cmd_bbr_enable)
 
-    p_bbr_disable = bbr_sub.add_parser("disable", help="Revert to cubic/pfifo_fast")
+    p_bbr_disable = bbr_sub.add_parser("disable", help="Restore previous TCP congestion-control settings")
     p_bbr_disable.add_argument(
         "--remove-persistence",
         action="store_true",

@@ -28,7 +28,29 @@ permissions:
 # keeps this ref's concurrency group forever. Later runs of that tag then wait
 # behind it. Each tag push starts on its own.
 jobs:
+  validate:
+    name: Validate optimization
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -e '.[dev]'
+          sudo apt-get update -qq
+          sudo apt-get install -y nftables
+      - name: Syntax and focused regression checks
+        run: |
+          .venv/bin/python -m compileall -q src
+          .venv/bin/python -m pytest tests/test_bbr.py tests/test_optimization.py tests/test_cli_menu.py -q
+      - name: Linux firewall integration
+        run: sudo env AGENT_TEST_NETFILTER=1 unshare --net .venv/bin/python -m pytest tests/test_optimization.py -q
+
   build:
+    needs: validate
     name: build-${{ matrix.asset }}
     runs-on: ${{ matrix.runs-on }}
     strategy:

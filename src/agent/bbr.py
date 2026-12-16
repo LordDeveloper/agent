@@ -102,8 +102,10 @@ def _write_module_load() -> dict[str, Any]:
     return {'path': str(BBR_MODULE_PATH), 'written': written}
 
 
-def _write_sysctl(settings: dict[str, str]) -> dict[str, Any]:
+def _write_sysctl(settings: dict[str, str], previous_settings: dict[str, str] | None = None) -> dict[str, Any]:
     lines = ['# Managed by Netinja agent — BBR tuning']
+    for key, value in (previous_settings or {}).items():
+        lines.append(f'# previous:{key}={value}')
     for key, value in settings.items():
         lines.append(f'{key}={value}')
     content = '\n'.join(lines) + '\n'
@@ -121,12 +123,23 @@ async def _load_module() -> dict[str, Any]:
         return {'loaded': True, 'modprobe': False}
     modprobe = shutil.which('modprobe')
     if not modprobe:
-        raise AgentError('VALIDATION_ERROR', 'modprobe not found; cannot load tcp_bbr module')
+        raise AgentError('UNSUPPORTED_CAPABILITY', 'BBR is unavailable and modprobe was not found; use a kernel with CONFIG_TCP_CONGESTION_BBR')
     proc = await _run([modprobe, 'tcp_bbr'], timeout=30)
     if proc.returncode != 0 and not _module_loaded():
         detail = (proc.stderr or proc.stdout or '').strip()[:300]
-        raise AgentError('VALIDATION_ERROR', f'Failed to load tcp_bbr: {detail or "unknown error"}')
+        raise AgentError('UNSUPPORTED_CAPABILITY', f'Failed to load tcp_bbr: {detail or "unknown error"}')
     return {'loaded': _module_loaded(), 'modprobe': True}
+
+
+def _previous_settings() -> dict[str, str]:
+    previous: dict[str, str] = {}
+    if BBR_SYSCTL_PATH.is_file():
+        for line in BBR_SYSCTL_PATH.read_text(encoding='utf-8').splitlines():
+            if line.startswith('# previous:') and '=' in line:
+                key, value = line.removeprefix('# previous:').split('=', 1)
+                if key in BBR_SETTINGS:
+                    previous[key] = value
+    return previous
 
 
 async def bbr_install(*, apply: bool = False) -> dict[str, Any]:
@@ -141,13 +154,30 @@ async def bbr_install(*, apply: bool = False) -> dict[str, Any]:
                 'Kernel does not expose BBR (upgrade kernel or enable CONFIG_TCP_CONGESTION_BBR)',
             )
     else:
-        loaded = await _load_module()
+        # BBR may be built into the kernel: modprobe is unnecessary in that case.
+        loaded = {'loaded': _module_loaded(), 'modprobe': False}
 
-    module = _write_module_load()
-    sysctl = _write_sysctl(BBR_SETTINGS)
+    current = {key: await _read_sysctl(key) for key in BBR_SETTINGS}
+    if not all(current.values()):
+        raise AgentError('UNSUPPORTED_CAPABILITY', 'Cannot read current TCP congestion-control settings')
+    previous = _previous_settings() or current
+    old_files = {path: path.read_text(encoding='utf-8') if path.is_file() else None
+                 for path in (BBR_MODULE_PATH, BBR_SYSCTL_PATH)}
     applied: dict[str, str] | None = None
-    if apply:
-        applied = await _apply_sysctl(BBR_SETTINGS)
+    try:
+        module = _write_module_load() if loaded['loaded'] else {'written': False}
+        sysctl = _write_sysctl(BBR_SETTINGS, previous)
+        if apply:
+            applied = await _apply_sysctl(BBR_SETTINGS)
+    except Exception:
+        for path, content in old_files.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(content, encoding='utf-8')
+        if apply:
+            await _apply_sysctl(current)
+        raise
     return {
         'installed': True,
         'module': loaded,
@@ -172,37 +202,45 @@ async def _apply_sysctl(settings: dict[str, str]) -> dict[str, str]:
 async def bbr_enable() -> dict[str, Any]:
     _require_linux()
     _require_root()
-    install = await bbr_install(apply=False)
-    applied = await _apply_sysctl(BBR_SETTINGS)
-    _write_sysctl(BBR_SETTINGS)
+    install = await bbr_install(apply=True)
     status = await bbr_status()
     return {
         'enabled': status['enabled'],
         'installed': True,
         'module': install['module'],
         'sysctl_file': install['sysctl_file'],
-        'applied': applied,
+        'applied': install['applied'],
     }
 
 
 async def bbr_disable(*, remove_persistence: bool = False) -> dict[str, Any]:
     _require_linux()
     _require_root()
-    applied = await _apply_sysctl(
-        {
+    previous = _previous_settings()
+    # An unmanaged disabled host is a no-op. Legacy installs have no saved baseline.
+    if not previous and _persisted_settings().get('net.ipv4.tcp_congestion_control') != 'bbr':
+        status = await bbr_status()
+        return {'enabled': status['enabled'], 'applied': {}, 'removed_files': [],
+                'tcp_congestion_control': status['current']['tcp_congestion_control']}
+    current = {key: await _read_sysctl(key) for key in BBR_SETTINGS}
+    try:
+        applied = await _apply_sysctl(previous or {
             'net.ipv4.tcp_congestion_control': DISABLED_CC,
             'net.core.default_qdisc': DISABLED_QDISC,
-        }
-    )
+        })
+    except Exception:
+        await _apply_sysctl(current)
+        raise
     removed: list[str] = []
     if remove_persistence:
         for path in (BBR_SYSCTL_PATH, BBR_MODULE_PATH):
             if path.is_file():
                 path.unlink()
                 removed.append(str(path))
-    elif BBR_SYSCTL_PATH.is_file():
-        BBR_SYSCTL_PATH.unlink()
-        removed.append(str(BBR_SYSCTL_PATH))
+    else:
+        # Keep the restored baseline through reboot even if it was originally
+        # configured only at runtime. The next enable captures a fresh baseline.
+        _write_sysctl(applied)
 
     status = await bbr_status()
     return {

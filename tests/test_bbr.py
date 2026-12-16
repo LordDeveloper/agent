@@ -1,96 +1,109 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from agent.bbr import bbr_disable, bbr_enable, bbr_install, bbr_status
+from agent import bbr
+from agent.errors import AgentError
 
 
-class _Result(SimpleNamespace):
-    def __init__(self, returncode: int = 0, stdout: str = '', stderr: str = ''):
-        super().__init__(returncode=returncode, stdout=stdout, stderr=stderr)
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    monkeypatch.setattr(bbr, 'BBR_MODULE_PATH', tmp_path / 'modules' / 'bbr.conf')
+    monkeypatch.setattr(bbr, 'BBR_SYSCTL_PATH', tmp_path / 'sysctl' / 'bbr.conf')
+    monkeypatch.setattr(bbr, '_require_linux', lambda: None)
+    monkeypatch.setattr(bbr, '_require_root', lambda: None)
+    monkeypatch.setattr(bbr, '_module_loaded', lambda: False)
+    values = {'net.ipv4.tcp_congestion_control': 'reno', 'net.core.default_qdisc': 'fq_codel',
+              'net.ipv4.tcp_available_congestion_control': 'reno cubic bbr'}
+
+    async def execute(args, **kwargs):
+        if args[:2] == ['sysctl', '-n']:
+            return SimpleNamespace(returncode=0, stdout=values.get(args[-1], ''), stderr='')
+        if args[:2] == ['sysctl', '-w']:
+            key, value = args[-1].split('=', 1)
+            values[key] = value
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+
+    monkeypatch.setattr(bbr, '_run', execute)
+    return values
 
 
-def test_bbr_status_reads_sysctl(monkeypatch):
-    monkeypatch.setattr('agent.bbr._require_linux', lambda: None)
-
-    def fake_run(args, **kwargs):
-        key = args[-1] if args[0] == 'sysctl' else ''
-        if key == 'net.ipv4.tcp_available_congestion_control':
-            return _Result(stdout='reno cubic bbr\n')
-        if key == 'net.ipv4.tcp_congestion_control':
-            return _Result(stdout='bbr\n')
-        if key == 'net.core.default_qdisc':
-            return _Result(stdout='fq\n')
-        return _Result()
-
-    monkeypatch.setattr('agent.bbr._module_loaded', lambda: True)
-    monkeypatch.setattr('agent.bbr._run', fake_run)
-
-    payload = bbr_status()
-    assert payload['supported'] is True
-    assert payload['enabled'] is True
-    assert payload['current']['tcp_congestion_control'] == 'bbr'
+async def test_status_and_builtin_kernel_do_not_need_modprobe(host, monkeypatch):
+    loader = AsyncMock(side_effect=AssertionError('built-in BBR needs no modprobe'))
+    monkeypatch.setattr(bbr, '_load_module', loader)
+    result = await bbr.bbr_status()
+    assert result['supported'] and not result['enabled']
+    await bbr.bbr_enable()
+    assert (await bbr.bbr_status())['enabled']
+    loader.assert_not_called()
 
 
-def test_bbr_install_writes_files(tmp_path, monkeypatch):
-    module_path = tmp_path / 'modules' / 'netinja-bbr.conf'
-    sysctl_path = tmp_path / 'sysctl' / '99-netinja-bbr.conf'
-    monkeypatch.setattr('agent.bbr.BBR_MODULE_PATH', module_path)
-    monkeypatch.setattr('agent.bbr.BBR_SYSCTL_PATH', sysctl_path)
-    monkeypatch.setattr('agent.bbr._require_linux', lambda: None)
-    monkeypatch.setattr('agent.bbr._require_root', lambda: None)
-    monkeypatch.setattr('agent.bbr._kernel_supports_bbr', lambda: True)
-    monkeypatch.setattr('agent.bbr._load_module', lambda: {'loaded': True, 'modprobe': False})
-
-    payload = bbr_install(apply=False)
-    assert payload['installed'] is True
-    assert 'tcp_bbr' in module_path.read_text(encoding='utf-8')
-    assert 'net.ipv4.tcp_congestion_control=bbr' in sysctl_path.read_text(encoding='utf-8')
-
-
-def test_bbr_enable_applies_settings(monkeypatch):
-    calls: list[list[str]] = []
-
-    def fake_run(args, **kwargs):
-        calls.append(list(args))
-        return _Result()
-
-    monkeypatch.setattr('agent.bbr._require_linux', lambda: None)
-    monkeypatch.setattr('agent.bbr._require_root', lambda: None)
-    monkeypatch.setattr('agent.bbr._run', fake_run)
-    monkeypatch.setattr('agent.bbr._kernel_supports_bbr', lambda: True)
-    monkeypatch.setattr('agent.bbr._load_module', lambda: {'loaded': True, 'modprobe': False})
-    monkeypatch.setattr('agent.bbr._write_module_load', lambda: {'written': True})
-    monkeypatch.setattr('agent.bbr._write_sysctl', lambda settings: {'written': True})
-    monkeypatch.setattr('agent.bbr.bbr_status', lambda: {'enabled': True})
-
-    result = bbr_enable()
-    assert result['enabled'] is True
-    assert any(args[:2] == ['sysctl', '-w'] for args in calls)
-
-
-def test_bbr_disable_reverts_to_cubic(monkeypatch, tmp_path):
-    sysctl_path = tmp_path / '99-netinja-bbr.conf'
-    sysctl_path.write_text('net.ipv4.tcp_congestion_control=bbr\n', encoding='utf-8')
-    monkeypatch.setattr('agent.bbr.BBR_SYSCTL_PATH', sysctl_path)
-    monkeypatch.setattr('agent.bbr.BBR_MODULE_PATH', tmp_path / 'module.conf')
-    monkeypatch.setattr('agent.bbr._require_linux', lambda: None)
-    monkeypatch.setattr('agent.bbr._require_root', lambda: None)
-    monkeypatch.setattr('agent.bbr._run', lambda args, **kwargs: _Result())
-    monkeypatch.setattr(
-        'agent.bbr.bbr_status',
-        lambda: {'enabled': False, 'current': {'tcp_congestion_control': 'cubic'}},
-    )
-
-    result = bbr_disable()
+async def test_enable_repeat_install_and_disable_restore_original(host):
+    await bbr.bbr_enable()
+    saved = bbr.BBR_SYSCTL_PATH.read_text()
+    await bbr.bbr_enable()
+    assert bbr.BBR_SYSCTL_PATH.read_text() == saved
+    await bbr.bbr_install(apply=False)
+    result = await bbr.bbr_disable(remove_persistence=True)
     assert result['enabled'] is False
-    assert not sysctl_path.exists()
+    assert host['net.ipv4.tcp_congestion_control'] == 'reno'
+    assert host['net.core.default_qdisc'] == 'fq_codel'
+    assert not bbr.BBR_SYSCTL_PATH.exists()
+    assert not bbr.BBR_MODULE_PATH.exists()
+    await bbr.bbr_disable()
+    assert host['net.ipv4.tcp_congestion_control'] == 'reno'
 
 
-def test_bbr_install_requires_root(monkeypatch):
-    monkeypatch.setattr('agent.bbr._require_linux', lambda: None)
-    with pytest.raises(Exception) as exc:
-        bbr_install()
-    assert 'root' in str(exc.value).lower()
+async def test_install_without_apply_saves_original_for_reboot(host):
+    await bbr.bbr_install(apply=False)
+    assert host['net.ipv4.tcp_congestion_control'] == 'reno'
+    assert bbr._previous_settings()['net.ipv4.tcp_congestion_control'] == 'reno'
+    host.update(bbr.BBR_SETTINGS)  # sysctl.d applies at reboot
+    await bbr.bbr_disable()
+    assert host['net.ipv4.tcp_congestion_control'] == 'reno'
+
+
+async def test_unsupported_kernel_leaves_no_persistence(host, monkeypatch):
+    host['net.ipv4.tcp_available_congestion_control'] = 'reno cubic'
+    monkeypatch.setattr(bbr, '_load_module', AsyncMock(return_value={'loaded': False}))
+    with pytest.raises(AgentError, match='Kernel does not expose BBR'):
+        await bbr.bbr_enable()
+    assert not bbr.BBR_SYSCTL_PATH.exists()
+
+
+async def test_apply_failure_rolls_back_runtime_and_files(host, monkeypatch):
+    original = bbr._run
+    failed = False
+
+    async def execute(args, **kwargs):
+        nonlocal failed
+        if args[-1] == 'net.ipv4.tcp_congestion_control=bbr' and not failed:
+            failed = True
+            return SimpleNamespace(returncode=1, stdout='', stderr='denied')
+        return await original(args, **kwargs)
+
+    monkeypatch.setattr(bbr, '_run', execute)
+    with pytest.raises(AgentError, match='denied'):
+        await bbr.bbr_enable()
+    assert host['net.core.default_qdisc'] == 'fq_codel'
+    assert not bbr.BBR_SYSCTL_PATH.exists()
+
+
+async def test_requires_root(monkeypatch):
+    monkeypatch.setattr(bbr, '_require_linux', lambda: None)
+    monkeypatch.setattr(bbr.os, 'geteuid', lambda: 1000, raising=False)
+    with pytest.raises(AgentError, match='root'):
+        await bbr.bbr_install()
+
+
+async def test_disable_preserves_restored_baseline_for_reboot(host):
+    await bbr.bbr_enable()
+    await bbr.bbr_disable()
+    assert bbr._persisted_settings()['net.ipv4.tcp_congestion_control'] == 'reno'
+    await bbr.bbr_disable()
+    await bbr.bbr_enable()
+    await bbr.bbr_disable()
+    assert host['net.core.default_qdisc'] == 'fq_codel'

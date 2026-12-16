@@ -63,6 +63,7 @@ async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None
     from agent.core_supervisor import bootstrap_enabled_cores
     from agent.db import Store
     from agent.mullvad_worker import mullvad_worker_loop
+    from agent.optimization import optimization_reconcile_loop, reconcile_optimization
     from agent.quota_enforcer import quota_enforcer_loop
     from agent.registry import CoreRegistry
     from agent.support.bandwidth import bandwidth_reconcile_loop, configure_runtime
@@ -110,6 +111,10 @@ async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None
             resolve_log_path(settings),
         )
         try:
+            await reconcile_optimization(settings.data_dir)
+        except Exception:
+            log.exception("optimization startup reconciliation failed")
+        try:
             await bootstrap_enabled_cores(settings, registry, log)
         except Exception:
             log.exception("bootstrap failed")
@@ -127,6 +132,7 @@ async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None
             log.exception("xray exit bind reapply failed")
 
         tasks: list[asyncio.Task[None]] = [
+            asyncio.create_task(optimization_reconcile_loop(settings, stop)),
             asyncio.create_task(bandwidth_reconcile_loop(registry, settings, stop)),
             asyncio.create_task(egress_reconcile_loop(registry, settings, stop)),
             asyncio.create_task(watch_task_files(settings, stop)),

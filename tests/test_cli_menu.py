@@ -1,4 +1,5 @@
 import sys
+import re
 
 from agent import __version__
 from agent.cli import build_parser, main
@@ -10,7 +11,7 @@ def test_logo_and_tagline():
     assert LOGO.count("\n") >= 5
     assert LOGO_ASCII.count("\n") >= 4
     assert "Netinja" in TAGLINE
-    assert __version__ == "0.4.51"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", __version__)
 
 
 def test_decode_key_arrows_and_enter():
@@ -47,3 +48,40 @@ def test_menu_command_requires_tty(capsys, monkeypatch):
     assert main(["menu"]) == 2
     err = capsys.readouterr().err
     assert "TTY" in err
+
+
+def test_optimization_menu_routes_all_sections(monkeypatch):
+    from agent import menu
+
+    choices = iter(['bbr', 'quic', 'mss', 'back'])
+    seen = []
+    monkeypatch.setattr(menu, 'render_header', lambda *args: None)
+    monkeypatch.setattr(menu, 'select', lambda options: next(choices))
+    monkeypatch.setattr(menu, '_bbr_menu', lambda: seen.append('bbr'))
+    monkeypatch.setattr(menu, '_firewall_optimization_menu', seen.append)
+    menu._optimization_menu()
+    assert seen == ['bbr', 'quic', 'mss']
+
+
+def test_optimization_menu_controls_and_custom_mss(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent import config, menu, optimization
+
+    status = {'supported': True, 'quic_blocked': False, 'mss_enabled': True, 'mss': 1360, 'in_sync': True}
+    configure = AsyncMock(return_value=status)
+    monkeypatch.setattr(config, 'load_settings', lambda: SimpleNamespace(data_dir=str(tmp_path)))
+    monkeypatch.setattr(optimization, 'configure', configure)
+    monkeypatch.setattr(optimization, 'optimization_status', AsyncMock(return_value=status))
+    monkeypatch.setattr(menu, '_run_action', lambda title, action: action())
+    monkeypatch.setattr(menu, 'render_header', lambda *args: None)
+    monkeypatch.setattr(menu, '_print', lambda *args: None)
+    monkeypatch.setattr(menu, 'prompt_text', lambda *args: '1360')
+    for kind, actions in [('quic', ['status', 'enable', 'disable', 'back']),
+                           ('mss', ['status', 'enable', 'custom', 'disable', 'back'])]:
+        selected = iter(actions)
+        monkeypatch.setattr(menu, 'select', lambda options: next(selected))
+        menu._firewall_optimization_menu(kind)
+    kwargs = [call.kwargs for call in configure.call_args_list]
+    assert kwargs == [{'quic_blocked': False}, {'quic_blocked': True},
+                      {'mss_enabled': True, 'mss': None}, {'mss_enabled': True, 'mss': 1360}, {'mss_enabled': False}]

@@ -1250,6 +1250,64 @@ def _tls_revoke_flow() -> None:
     _run_action("Revoke certificate", _do)
 
 
+def _optimization_menu() -> None:
+    while True:
+        render_header("Optimization")
+        picked = select([
+            Choice("bbr", "BBR Optimization", MAGENTA, "1"),
+            Choice("quic", "QUIC Management", CYAN, "2"),
+            Choice("mss", "MSS Optimization", GREEN, "3"),
+            Choice("back", "Back", WHITE, "0"),
+        ])
+        if picked in {None, "back"}:
+            return
+        if picked == "bbr":
+            _bbr_menu()
+        else:
+            _firewall_optimization_menu(picked)
+
+
+def _firewall_optimization_menu(kind: str) -> None:
+    from agent.config import load_settings
+    from agent.optimization import configure, optimization_status, validate_mss
+
+    data_dir = load_settings().data_dir
+    title = "QUIC Management" if kind == "quic" else "MSS Optimization"
+
+    def action(picked: str) -> None:
+        if picked == "status":
+            result = run_sync(optimization_status(data_dir))
+        elif kind == "quic":
+            result = run_sync(configure(data_dir, quic_blocked=picked == "disable"))
+        elif picked == "custom":
+            value = validate_mss(prompt_text("TCP MSS (536-65495)", "1360"))
+            result = run_sync(configure(data_dir, mss_enabled=True, mss=value))
+        else:
+            result = run_sync(configure(data_dir, mss_enabled=picked == "enable", **({"mss": None} if picked == "enable" else {})))
+        _print(kv("Supported", "yes" if result['supported'] else "no", CYAN))
+        _print(kv("QUIC traffic", "blocked (v1/v2 Initial)" if result['quic_blocked'] else "allowed by Agent", WHITE))
+        _print(kv("MSS enabled", "yes" if result['mss_enabled'] else "no", WHITE))
+        _print(kv("MSS value", str(result['mss']) if result['mss'] else "automatic (path MTU)", WHITE))
+        _print(kv("Saved settings applied", "yes" if result['in_sync'] else "no", YELLOW))
+        if result.get('error'):
+            _print(paint(result['error'], RED))
+
+    while True:
+        render_header(title)
+        choices = [
+            Choice("status", "Status", CYAN, "1"),
+            Choice("enable", "Enable QUIC traffic" if kind == "quic" else "Enable path MTU clamping", GREEN, "2"),
+            Choice("disable", "Disable QUIC traffic" if kind == "quic" else "Disable MSS clamping", YELLOW, "3"),
+        ]
+        if kind == "mss":
+            choices.append(Choice("custom", "Set custom TCP MSS", WHITE, "4"))
+        choices.append(Choice("back", "Back", WHITE, "0"))
+        picked = select(choices)
+        if picked in {None, "back"}:
+            return
+        _run_action(title, lambda: action(picked))
+
+
 def _bbr_menu() -> None:
     while True:
         render_header("BBR")
@@ -1274,7 +1332,7 @@ def _bbr_menu() -> None:
                 _run_action("Enable BBR", _show_bbr_enable)
         elif picked == "disable":
             remove = confirm("Remove persisted sysctl/module files?", default=False)
-            if confirm("Disable BBR and revert to cubic?", default=True):
+            if confirm("Disable BBR and restore previous TCP settings?", default=True):
                 _run_action("Disable BBR", lambda: _show_bbr_disable(remove_persistence=remove))
 
 
@@ -2173,7 +2231,7 @@ def run_interactive() -> int:
                     Choice("cores", "Cores", RED, "2"),
                     Choice("service", "Service", CYAN, "3"),
                     Choice("tls", "TLS Certificates", YELLOW, "4"),
-                    Choice("bbr", "BBR", MAGENTA, "5"),
+                    Choice("optimization", "Optimization", MAGENTA, "5"),
                     Choice("dns_leak", "DNS leak & ads blocker", MAGENTA, "6"),
                     Choice("peer_diagnose", "Peer / client diagnose", CYAN, "7"),
                     Choice("bandwidth", "Speed limits (bandwidth)", MAGENTA, "8"),
@@ -2200,8 +2258,8 @@ def run_interactive() -> int:
                 _service_menu()
             elif picked == "tls":
                 _tls_menu()
-            elif picked == "bbr":
-                _bbr_menu()
+            elif picked == "optimization":
+                _optimization_menu()
             elif picked == "dns_leak":
                 _dns_leak_menu()
             elif picked == "peer_diagnose":
