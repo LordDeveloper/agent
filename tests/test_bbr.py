@@ -107,3 +107,5 @@ async def test_disable_preserves_restored_baseline_for_reboot(host):
     await bbr.bbr_enable()
     await bbr.bbr_disable()
     assert host['net.core.default_qdisc'] == 'fq_codel'
+    await bbr.bbr_disable(remove_persistence=True)
+    assert not bbr.BBR_SYSCTL_PATH.exists()

@@ -219,8 +219,14 @@ async def bbr_disable(*, remove_persistence: bool = False) -> dict[str, Any]:
     previous = _previous_settings()
     # An unmanaged disabled host is a no-op. Legacy installs have no saved baseline.
     if not previous and _persisted_settings().get('net.ipv4.tcp_congestion_control') != 'bbr':
+        removed = []
+        if remove_persistence:
+            for path in (BBR_SYSCTL_PATH, BBR_MODULE_PATH):
+                if path.is_file():
+                    path.unlink()
+                    removed.append(str(path))
         status = await bbr_status()
-        return {'enabled': status['enabled'], 'applied': {}, 'removed_files': [],
+        return {'enabled': status['enabled'], 'applied': {}, 'removed_files': removed,
                 'tcp_congestion_control': status['current']['tcp_congestion_control']}
     current = {key: await _read_sysctl(key) for key in BBR_SETTINGS}
     try:

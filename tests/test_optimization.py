@@ -154,7 +154,10 @@ async def test_linux_quic_packets_and_unrelated_udp(tmp_path):
             other_packets = [b'ordinary UDP', bytes.fromhex('e000000001'), bytes.fromhex('c06b3343cf'), bytes.fromhex('c000000002')]
             await opt.configure(tmp_path, quic_blocked=True)
             for packet in initial_packets:
-                sender.sendto(packet + bytes(1200), target)
+                try:
+                    sender.sendto(packet + bytes(1200), target)
+                except PermissionError:
+                    pass  # Linux reports an OUTPUT drop directly to a local sender.
                 with pytest.raises(socket.timeout):
                     receiver.recvfrom(2048)
             for packet in other_packets:
