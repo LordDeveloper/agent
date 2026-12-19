@@ -101,6 +101,9 @@ class Store:
     async def get_doc(self, core: str, kind: str, doc_id: str) -> dict[str, Any] | None:
         return await self._documents.get_doc(core, kind, doc_id)
 
+    async def delete_client_documents(self, core: str, keys: list[str], audit: tuple[str, str, str] | None = None) -> list[str]:
+        return await self._documents.delete_client_documents(core, keys, audit)
+
     async def find_client_document_ids(self, core: str, kind: str, keys: list[str], *, password_alias: bool = False) -> list[str]:
         return await self._documents.find_client_document_ids(core, kind, keys, password_alias=password_alias)
 

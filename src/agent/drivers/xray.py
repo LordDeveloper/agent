@@ -1018,7 +1018,10 @@ class XrayDriver(CoreDriver):
         by_email: dict[str, dict[str, Any]],
         by_id: dict[str, dict[str, Any]],
     ) -> dict[str, Any]:
-        response = self._response_client(client, by_email, by_id)
+        # Keep internal quota/routing metadata until it has been persisted.
+        # Only the final API boundary narrows the response to panel identity.
+        response = dict(client)
+        response.update(self._response_client(client, by_email, by_id))
         if isinstance(native, dict):
             response["_wire_user"] = native
         return response
@@ -2167,6 +2170,11 @@ class XrayDriver(CoreDriver):
                 413,
             )
 
+        from agent.support.client_routing import validate as validate_client_routing
+        for raw in clients:
+            if isinstance(raw, dict) and 'routing' in raw:
+                validate_client_routing(raw['routing'])
+
         inbound = await self._inbound_shell(inbound_id)
         inbound = await self._ensure_shadowsocks_method(inbound)
         tag = str(inbound["tag"])
@@ -2504,6 +2512,13 @@ class XrayDriver(CoreDriver):
                 failed += len(applied)
                 succeeded = max(0, succeeded - len(applied))
                 applied = []
+            from agent.support.client_routing import save_clients
+            routed_by_email = {str(raw.get("email") or ""): raw["routing"] for raw in clients if isinstance(raw, dict) and "routing" in raw}
+            for row in applied:
+                email = str(row.get("email") or "")
+                if email in routed_by_email:
+                    row["routing"] = routed_by_email[email]
+            client_routing_status = await save_clients(self, tag, applied)
             self._remember_identities(applied)
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -2518,6 +2533,7 @@ class XrayDriver(CoreDriver):
             "failed": failed,
             "errors": errors,
             "clients": [panel_client_response(row) for row in applied],
+            "routing_status": client_routing_status,
             "ms": elapsed_ms,
         }
 
@@ -2646,9 +2662,12 @@ class XrayDriver(CoreDriver):
                             errors.append({"email": key, "id": key, "message": exc.message})
                     forget_keys = [item for item in forget_keys if item not in drop_emails]
             if forget_keys:
-                unique_forget = list(dict.fromkeys([*forget_keys, *id_keys, *email_keys]))
-                await self._forget_client_quotas(unique_forget)
-                await self._forget_disabled_keys(unique_forget)
+                from agent.support.client_routing import remove_clients
+                for forgotten in forget_keys:
+                    wire_email = wire_by_key.get(forgotten, forgotten)
+                    await remove_clients(self, tag, [forgotten, wire_email], email=wire_email)
+                # Never forget metadata for another row that failed in this batch.
+                unique_forget = list(dict.fromkeys([*forget_keys, *(wire_by_key.get(key, key) for key in forget_keys)]))
                 await self._forget_client_keys(unique_forget)
 
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -3210,12 +3229,12 @@ class XrayDriver(CoreDriver):
 
         await gather_independent(*(drop(tag, found) for tag, found in plan.items()))
 
-    async def delete_client(self, inbound_id: int | str, client_key: str) -> bool:
+    async def delete_client(self, inbound_id: int | str, client_key: str, routing: dict | None = None) -> bool:
         async with self._inbound_lock(self.inbound_tag(inbound_id)):
             inbound = await self._inbound_shell(inbound_id, include_clients=False)
-            return await self._delete_client_locked(inbound_id, client_key, inbound)
+            return await self._delete_client_locked(inbound_id, client_key, inbound, routing)
 
-    async def _delete_client_locked(self, inbound_id, client_key, inbound) -> bool:
+    async def _delete_client_locked(self, inbound_id, client_key, inbound, routing=None) -> bool:
         key = str(client_key or "").strip()
         if not key:
             raise AgentError("VALIDATION_ERROR", "client key is required", 422)
@@ -3229,6 +3248,13 @@ class XrayDriver(CoreDriver):
             meta = await self.store.get_doc(self.key, _QUOTA_KIND, key)
             if isinstance(meta, dict):
                 email = str(meta.get("email") or "").strip()
+                tag = str(inbound["tag"])
+        if not email:
+            from agent.support.client_routing import ClientRoutingState
+            state = ClientRoutingState(self.settings.data_dir)
+            saved = await asyncio.to_thread(state.lookup, current_scope(), key)
+            if saved.get("inbound") == str(inbound["tag"]):
+                email = str(saved.get("email") or "")
                 tag = str(inbound["tag"])
         if not email:
             # Panel sends the email as the path key. A UUID remembered from
@@ -3267,9 +3293,10 @@ class XrayDriver(CoreDriver):
             protocol=protocol,
             inbound_settings=inbound_settings,
         )
-        await self._forget_client_keys([key, email])
+        from agent.support.client_routing import remove_clients
+        deleted_ids = await self._forget_client_keys([key, email], ("delete", f"xray/inbound/{inbound_id}/clients/{key}", email))
+        await remove_clients(self, tag, [*deleted_ids, key, email], email=email, routing=routing)
         await self._release_emails_from_other_inbounds([email], tag)
-        await self.audit.record("delete", f"xray/inbound/{inbound_id}/clients/{key}", email)
         return True
 
     async def _emails_on_other_inbounds(self, emails: list[str], keep_tag: str) -> dict[str, list[str]]:
@@ -3317,14 +3344,11 @@ class XrayDriver(CoreDriver):
             return remembered
         return ""
 
-    async def _forget_client_keys(self, keys: list[str]) -> None:
+    async def _forget_client_keys(self, keys: list[str], audit: tuple[str, str, str] | None = None) -> list[str]:
         self._quota_cache_revision += 1
         self._quota_index_cache = None
         try:
-            for kind in (_QUOTA_KIND, _DISABLED_KIND):
-                doc_ids = await self.store.find_client_document_ids(self.key, kind, keys)
-                for doc_id in doc_ids:
-                    await self.store.delete_doc(self.key, kind, doc_id)
+            return await self.store.delete_client_documents(self.key, keys, audit)
         finally:
             self._quota_cache_revision += 1
             self._quota_index_cache = None
@@ -3797,7 +3821,9 @@ class XrayDriver(CoreDriver):
                     _log.exception("failed to route sendThrough %s", source)
         from agent.support.xray_exit_bind import pins_from_outbounds, remember_public_pins
 
-        remember_public_pins(pins_from_outbounds(outbounds))
+        pins = pins_from_outbounds(outbounds)
+        if pins:
+            await asyncio.to_thread(remember_public_pins, pins)
 
     async def remove_outbounds(self, tags: list[str]) -> dict[str, Any]:
         return await self._api_call("remove_outbounds", tags)

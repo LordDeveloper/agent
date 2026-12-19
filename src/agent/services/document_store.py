@@ -578,6 +578,31 @@ class DocumentStore:
             artifact = await session.get(CoreArtifact, (core, kind, str(doc_id)))
             return dict(artifact.data) if artifact else None
 
+    async def delete_client_documents(self, core: str, keys: list[str], audit: tuple[str, str, str] | None = None) -> list[str]:
+        """One writer acquisition/commit for alias cleanup and its audit record."""
+        from agent.database.models.audit import AuditLogEntry
+        wanted = sorted({str(key).strip() for key in keys if str(key).strip()})
+        deleted_ids: list[str] = []
+        async with self._runtime.writing() as session:
+            for offset in range(0, len(wanted), 200):
+                batch = wanted[offset:offset + 200]
+                candidates = select(Client.id).where(Client.core_id == core, Client.id.in_(batch)).union(
+                    select(Client.id).where(Client.core_id == core, Client.email.in_(batch)),
+                )
+                stmt = select(Client.id, Client.scope).outerjoin(
+                    Quota, and_(Quota.core_id == Client.core_id, Quota.client_id == Client.id),
+                ).where(Client.core_id == core, Client.id.in_(candidates),
+                        or_(Client.role == "xray_disabled", Quota.client_id.is_not(None)))
+                ids = [cid for cid, scope in (await session.execute(stmt)).all() if row_visible(core, scope)]
+                deleted_ids.extend(ids)
+                if ids:
+                    # Quotas and pending traffic are FK children; delete once.
+                    await session.execute(delete(Client).where(Client.core_id == core, Client.id.in_(ids)))
+            if audit is not None:
+                session.add(AuditLogEntry(ts=_now(), action=audit[0], resource=audit[1], detail=audit[2]))
+            await session.commit()
+        return deleted_ids
+
     async def find_client_document_ids(self, core: str, kind: str, keys: list[str], *, password_alias: bool = False) -> list[str]:
         """Find quota/disabled storage PKs without decoding every client document."""
         if kind not in {QUOTA_KIND, DISABLED_KIND}:

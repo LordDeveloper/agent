@@ -16,6 +16,10 @@ async def status_routing(
     from agent.auth_scope import row_visible
     from agent.support.egress_tasks import get_scheduler
 
+    if core == "xray":
+        from agent.support.client_routing import public_status
+        return await public_status(request.app.state.settings.data_dir, client_id)
+
     scheduler = get_scheduler()
     if scheduler is None:
         return {"success": True, "status": "not_required", "tasks": []}

@@ -1,6 +1,6 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Body, Depends, Request
 
 from agent.api.lifecycle import attach_lifecycle, health_payload
 from agent.drivers.xray import XrayDriver
@@ -31,6 +31,13 @@ def get_xray(registry: CoreRegistry = Depends(get_registry)) -> XrayDriver:
 
 
 attach_lifecycle(router, core="xray", get_driver=get_xray)
+
+
+def _client_payload(payload: ClientPayload) -> dict[str, Any]:
+    data = payload.model_dump(exclude_none=True)
+    if "routing" in payload.model_fields_set:
+        data["routing"] = getattr(payload, "routing", None)
+    return data
 
 
 @router.get("/status")
@@ -124,7 +131,7 @@ async def delete_inbound(inbound_id: str, xray: XrayDriver = Depends(get_xray)):
 @router.post("/inbounds/{inbound_id}/clients")
 async def add_client(inbound_id: str, payload: ClientPayload, xray: XrayDriver = Depends(get_xray)):
     try:
-        client = await xray.add_client(inbound_id, payload.model_dump(exclude_none=True))
+        client = await xray.add_client(inbound_id, _client_payload(payload))
     except AgentError as exc:
         raise_agent_error(exc.code, exc.message, exc.status)
     return {"success": True, "client": client}
@@ -176,7 +183,7 @@ async def get_client_record(inbound_id: str, client_key: str, xray: XrayDriver =
 @router.put("/inbounds/{inbound_id}/clients/{client_key}")
 async def update_client(inbound_id: str, client_key: str, payload: ClientPayload, xray: XrayDriver = Depends(get_xray)):
     try:
-        client = await xray.update_client(inbound_id, client_key, payload.model_dump(exclude_none=True))
+        client = await xray.update_client(inbound_id, client_key, _client_payload(payload))
     except AgentError as exc:
         raise_agent_error(exc.code, exc.message, exc.status)
     except Exception as exc:
@@ -185,12 +192,15 @@ async def update_client(inbound_id: str, client_key: str, payload: ClientPayload
 
 
 @router.delete("/inbounds/{inbound_id}/clients/{client_key}")
-async def delete_client(inbound_id: str, client_key: str, xray: XrayDriver = Depends(get_xray)):
+async def delete_client(inbound_id: str, client_key: str, body: dict[str, Any] | None = Body(default=None), xray: XrayDriver = Depends(get_xray)):
     try:
-        await xray.delete_client(inbound_id, client_key)
+        from agent.support.client_routing import validate
+        routing = (body or {}).get("routing")
+        validate(routing)
+        await xray.delete_client(inbound_id, client_key, routing=routing)
     except AgentError as exc:
         raise_agent_error(exc.code, exc.message, exc.status)
-    return {"success": True}
+    return {"success": True, "routing_status": "pending"}
 
 
 @router.post("/inbounds/{inbound_id}/clients/{client_key}/reset-traffic")

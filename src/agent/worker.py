@@ -48,6 +48,7 @@ async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None
     from agent.support.bandwidth import bandwidth_reconcile_loop, configure_runtime
     from agent.support.egress_tasks import configure_egress, egress_reconcile_loop
     from agent.support.proxy_protocol_forwarder import stop_forwarders
+    from agent.support.client_routing import reconcile_loop as client_routing_loop
     from agent.support.quota_identity_migration import migrate_client_quota_identity
     from agent.traffic.service import TrafficService
     from agent.traffic_worker import traffic_worker_loop
@@ -115,6 +116,7 @@ async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None
             asyncio.create_task(bandwidth_reconcile_loop(registry, settings, stop)),
             asyncio.create_task(egress_reconcile_loop(registry, settings, stop)),
             asyncio.create_task(watch_task_files(settings, stop)),
+            asyncio.create_task(client_routing_loop(registry, settings, stop)),
         ]
         if float(settings.quota_enforce_interval) > 0:
             tasks.append(asyncio.create_task(quota_enforcer_loop(registry, settings, stop)))

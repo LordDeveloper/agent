@@ -1738,6 +1738,38 @@ async def _drop_conflicting_policy(
     return ok
 
 
+_ads_dns_layouts: set[tuple] = set()
+_ads_dns_lock: asyncio.Lock | None = None
+
+
+async def ensure_client_ads_dns(core: str, interfaces: list[dict[str, Any]]) -> None:
+    """Prepare peer DNS in Agent work, once per interface layout, never via panel RPC."""
+    from agent.errors import AgentError
+    from agent.support import record_is_enabled
+    enabled = any(
+        isinstance(peer, dict) and record_is_enabled(peer)
+        and str(peer.get("ads_block", False)).lower() in {"true", "1", "yes"}
+        for row in interfaces for peer in (row.get("peers") or [])
+    )
+    if not enabled:
+        return
+    layout = (core, tuple(sorted((str(row.get("name") or row.get("id") or ""),
+                                 str(row.get("subnet") or row.get("address") or "")) for row in interfaces)))
+    if layout in _ads_dns_layouts:
+        return
+    global _ads_dns_lock
+    if _ads_dns_lock is None:
+        _ads_dns_lock = asyncio.Lock()
+    async with _ads_dns_lock:
+        if layout in _ads_dns_layouts:
+            return
+        from agent.ads_block import ads_block_ensure
+        result = await ads_block_ensure()
+        if not result.get("ok"):
+            raise AgentError("DNS_SETUP_INCOMPLETE", "Client ads DNS is not ready", 503)
+        _ads_dns_layouts.add(layout)
+
+
 async def reconcile_core_egress(
     store: Store,
     core: str,
@@ -1758,6 +1790,8 @@ async def reconcile_core_egress(
     """
     if not shutil.which("ip"):
         return {"ok": False, "skipped": True, "reason": "ip not found"}
+
+    await ensure_client_ads_dns(core, interfaces)
 
     cache = _EgressCache()
     desired = desired_rules_from_interfaces(interfaces)
