@@ -65,7 +65,7 @@ from agent.support.proxy_protocol_forwarder import (
 )
 from agent.asyncutil import READ_BUDGET_SECONDS, bounded_gather, gather_independent, maybe_await, read_deadline
 from agent.support import aiofs
-from agent.xray_service import api_base_from_config, describe_httpapi_guard, xray_auth_from_config
+from agent.xray_service import api_base_from_config, client_api_base, describe_httpapi_guard, xray_auth_from_config
 
 _TAG_RE = re.compile(r"^inbound-(.+)$")
 _XRAY_UNIT = "xray"
@@ -215,7 +215,7 @@ class XrayDriver(CoreDriver):
         self._client: XrayHttpClient | None = None
         self._client_key: tuple[str, str, str] | None = None
         self._settings_cache: tuple[int | None, XraySettings] | None = None
-        self._api_ready_until = 0.0
+        self._api_client_gate = asyncio.Lock()
         self._inbound_locks: dict[str, asyncio.Lock] = {}
         self._config_lock = threading.Lock()
         self._config_cache: tuple[str, int, int, dict[str, Any]] | None = None
@@ -276,7 +276,6 @@ class XrayDriver(CoreDriver):
             self._client.close()
         self._client = None
         self._client_key = None
-        self._api_ready_until = 0.0
 
     async def _ensure_api_ready(self) -> None:
         """Ensure HTTP API is reachable without restarting a live xray.service (keep connections)."""
@@ -349,18 +348,42 @@ class XrayDriver(CoreDriver):
         return Path(self.settings.xray.binary).is_file() or shutil.which("xray") is not None
 
     async def _api(self) -> XrayHttpClient:
-        # A live client was checked moments ago. Skipping the stats ping and the
-        # config re-read keeps a single delete from repeating that work.
-        if (
-            self._client_override is None
-            and self._client is not None
-            and time.monotonic() < self._api_ready_until
-        ):
+        # The actual endpoint establishes reachability. A stats/sys preflight
+        # can stall a healthy users API for tens of seconds under traffic load.
+        # Starting/repairing the service belongs to lifecycle/bootstrap work.
+        if self._client_override is not None:
+            return self._client_override
+        async with self._api_client_gate:
+            base = self.settings.xray
+            try:
+                config = await self._cached_config()
+            except AgentError as exc:
+                if exc.code != "CONFIG_NOT_FOUND":
+                    raise
+                config = {}
+            block = config.get("httpapi")
+            block = block if isinstance(block, dict) else {}
+            resolved = XraySettings(
+                api_base=client_api_base(str(block.get("listen") or base.api_base), base.api_base),
+                username=str(block.get("username") or base.username),
+                password=str(block.get("password") or base.password),
+                binary=base.binary, config=base.config,
+                timeout=base.timeout, connect_timeout=base.connect_timeout,
+            )
+            cached = self._config_cache
+            self._settings_cache = (cached[1] if cached is not None else None, resolved)
+            key = (resolved.api_base, resolved.username, resolved.password)
+            if self._client is None or self._client_key != key:
+                previous = self._client
+                self._client = XrayHttpClient(resolved)
+                self._client_key = key
+                if previous is not None:
+                    close = getattr(previous, "aclose", None)
+                    if callable(close):
+                        await maybe_await(close())
+                    else:
+                        previous.close()
             return self._client
-        await self._ensure_api_ready()
-        if self._client_override is None:
-            self._api_ready_until = time.monotonic() + 15.0
-        return self.client
 
     async def _api_call(self, name: str, *args: Any, **kwargs: Any) -> Any:
         api = await self._api()
@@ -1162,20 +1185,6 @@ class XrayDriver(CoreDriver):
             seen.add(email)
             emails.append(email)
 
-        if len(emails) > 1:
-            try:
-                rows = await self._api_call("list_users", tag)
-            except AgentError:
-                return {}, {}
-            wanted = set(emails)
-            return self._index_user_rows(
-                [
-                    normalize_xray_client(row)
-                    for row in rows
-                    if isinstance(row, dict) and str(row.get("email") or "").strip() in wanted
-                ]
-            )
-
         async def lookup(email: str) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
             try:
                 rows = await self._api_call("list_users", tag, email)
@@ -1598,6 +1607,12 @@ class XrayDriver(CoreDriver):
         if not wanted:
             return []
         keys = {wanted}
+        # Panel node_id is the quota PK. Avoid loading every quota to resolve
+        # this common path; retain alias scanning for older protocol/email keys.
+        row = await self.store.get_doc(self.key, _QUOTA_KIND, wanted)
+        if isinstance(row, dict):
+            keys.update(identity_lookup_keys(row))
+            return [wanted, *sorted(keys - {wanted})]
         index = await self._quota_index()
         for row in index.values():
             if wanted in identity_lookup_keys(row):
@@ -1823,13 +1838,11 @@ class XrayDriver(CoreDriver):
         tag: str,
         emails: list[str] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-        """Users visible on this inbound. One list for a batch, one email for a single client."""
+        """Targeted user reads when emails are supplied; full lists only for maintenance."""
         wanted = [str(email).strip() for email in (emails or []) if str(email).strip()]
         try:
-            if len(wanted) > 1:
-                rows = await self._api_call("list_users", tag)
-                return self._index_user_rows([row for row in (rows or []) if isinstance(row, dict)])
             if wanted:
+                wanted = list(dict.fromkeys(wanted))
                 parts = await bounded_gather(
                     [lambda email=email: self._api_call("list_users", tag, email) for email in wanted],
                     limit=_CLIENT_PARALLELISM,
@@ -2554,7 +2567,7 @@ class XrayDriver(CoreDriver):
                 413,
             )
 
-        inbound = await self.get_inbound(inbound_id)
+        inbound = await self._inbound_shell(inbound_id, include_clients=False)
         tag = str(inbound["tag"])
         started = time.perf_counter()
         errors: list[dict[str, str]] = []
@@ -2562,7 +2575,7 @@ class XrayDriver(CoreDriver):
         failed = 0
 
         async with self._inbound_lock(tag):
-            inbound = await self.get_inbound(inbound_id)
+            inbound = await self._inbound_shell(inbound_id)
             by_email, by_id = self._index_clients(inbound)
             protocol = self._protocol_of(inbound)
             inbound_settings = inbound.get("settings") if isinstance(inbound.get("settings"), dict) else None
@@ -2681,35 +2694,54 @@ class XrayDriver(CoreDriver):
         try:
             await self._api_call("remove_users", tag, unique)
             removed.update(unique)
-        except AgentError:
-            async def drop_one(email: str) -> tuple[str, str | None]:
-                try:
-                    await self._api_call("remove_users", tag, [email])
-                    return email, None
-                except AgentError as exc:
-                    if _is_missing_user_error(exc):
-                        return email, None
-                    return email, exc.message
-                except Exception as exc:  # noqa: BLE001
-                    return email, f"{type(exc).__name__}: {exc}"
-
-            outcomes = await bounded_gather(
-                [lambda email=email: drop_one(email) for email in unique],
-                limit=_CLIENT_PARALLELISM,
-            )
-            for outcome in outcomes:
-                if not isinstance(outcome, tuple):
-                    continue
-                email, message = outcome
-                if message is None:
+        except AgentError as exc:
+            if exc.status >= 500 or exc.code == "INVALID_CREDENTIALS":
+                errors.extend({"email": email, "message": exc.message} for email in unique)
+                return removed
+            if len(unique) == 1:
+                email = unique[0]
+                if _is_missing_user_error(exc):
                     removed.add(email)
                 else:
-                    errors.append({"email": email, "message": message})
+                    errors.append({"email": email, "message": exc.message})
+                    return removed
+            else:
+                return await self._remove_live_clients_individually(tag, unique, errors)
         except Exception as exc:  # noqa: BLE001
             for email in unique:
                 errors.append({"email": email, "message": f"{type(exc).__name__}: {exc}"})
             return removed
 
+        return await self._verify_removed_clients(tag, removed, unique, errors)
+
+    async def _remove_live_clients_individually(self, tag, unique, errors) -> set[str]:
+        removed: set[str] = set()
+        async def drop_one(email: str) -> tuple[str, str | None]:
+            try:
+                await self._api_call("remove_users", tag, [email])
+                return email, None
+            except AgentError as exc:
+                if _is_missing_user_error(exc):
+                    return email, None
+                return email, exc.message
+            except Exception as exc:  # noqa: BLE001
+                return email, f"{type(exc).__name__}: {exc}"
+
+        outcomes = await bounded_gather(
+            [lambda email=email: drop_one(email) for email in unique],
+            limit=_CLIENT_PARALLELISM,
+        )
+        for outcome in outcomes:
+            if not isinstance(outcome, tuple):
+                continue
+            email, message = outcome
+            if message is None:
+                removed.add(email)
+            else:
+                errors.append({"email": email, "message": message})
+        return await self._verify_removed_clients(tag, removed, unique, errors)
+
+    async def _verify_removed_clients(self, tag, removed, unique, errors) -> set[str]:
         # users/remove can report success and leave the credential in place.
         # A disable that did not actually drop the user must fail so the panel retries.
         try:
@@ -2837,13 +2869,9 @@ class XrayDriver(CoreDriver):
         wanted = {str(key).strip() for key in keys if str(key).strip()}
         if not wanted:
             return
-        for row in await self._disabled_docs():
-            cid = str(row.get("id") or "").strip()
-            email = str(row.get("email") or "").strip()
-            password = str(row.get("password") or "").strip()
-            doc_id = cid or email
-            if doc_id and (cid in wanted or email in wanted or password in wanted or doc_id in wanted):
-                await self.store.delete_doc(self.key, _DISABLED_KIND, doc_id)
+        doc_ids = await self.store.find_client_document_ids(self.key, _DISABLED_KIND, list(wanted), password_alias=True)
+        for doc_id in doc_ids:
+            await self.store.delete_doc(self.key, _DISABLED_KIND, doc_id)
 
     async def present_inbounds(self, inbounds: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Show quota-disabled clients that were removed from live Xray."""
@@ -3064,7 +3092,7 @@ class XrayDriver(CoreDriver):
     async def update_client(self, inbound_id: int | str, client_key: str, payload: dict[str, Any]) -> dict[str, Any]:
         # The route key is the panel node_id. Quota records expand it to the
         # protocol UUID used by this core.
-        inbound = await self.get_inbound(inbound_id)
+        inbound = await self._inbound_shell(inbound_id)
         current = self._find_client(inbound, client_key)
         payload_email = ""
         try:
@@ -3078,6 +3106,20 @@ class XrayDriver(CoreDriver):
                 current = self._find_client(inbound, alias)
                 if current is not None:
                     break
+        if current is None:
+            meta = await self.store.get_doc(self.key, _QUOTA_KIND, str(client_key)) or {}
+            probe = payload_email or str(meta.get("email") or self._identity_email.get(str(client_key)) or client_key)
+            live = await self._find_live_user(str(inbound["tag"]), probe)
+            if live is not None:
+                current = normalize_xray_client(live)
+        if current is not None:
+            meta = await self.store.get_doc(self.key, _QUOTA_KIND, str(client_key))
+            if isinstance(meta, dict):
+                apply_quota_meta(current, meta, include_flags=True)
+                publish_document_identity(current, meta, protocol_id=str(current.get("id") or ""),
+                                          email=str(current.get("email") or ""))
+            else:
+                current = await self._with_stored_quota(current, include_flags=True)
         if current is None:
             merged = apply_panel_identity(normalize_xray_client(payload), store_kind="xray")
             if not str(merged.get("agent_id") or "").strip():
@@ -3145,6 +3187,9 @@ class XrayDriver(CoreDriver):
                 return
         else:
             plan = emails_on_other_inbounds(config, set(emails), keep_tag)
+        if scope_is_enforced(self.key):
+            scopes = await self.store.resource_scope_map(self.key, "inbound")
+            plan = {tag: rows for tag, rows in plan.items() if scopes.get(tag, DEFAULT_SCOPE) == current_scope()}
 
         async def drop(tag: str, found: list[str]) -> None:
             for offset in range(0, len(found), _CLIENT_BATCH_MAX):
@@ -3160,6 +3205,11 @@ class XrayDriver(CoreDriver):
         await gather_independent(*(drop(tag, found) for tag, found in plan.items()))
 
     async def delete_client(self, inbound_id: int | str, client_key: str) -> bool:
+        async with self._inbound_lock(self.inbound_tag(inbound_id)):
+            inbound = await self._inbound_shell(inbound_id, include_clients=False)
+            return await self._delete_client_locked(inbound_id, client_key, inbound)
+
+    async def _delete_client_locked(self, inbound_id, client_key, inbound) -> bool:
         key = str(client_key or "").strip()
         if not key:
             raise AgentError("VALIDATION_ERROR", "client key is required", 422)
@@ -3169,6 +3219,11 @@ class XrayDriver(CoreDriver):
         except AgentError:
             tag, email = "", ""
         removed = False
+        if not email:
+            meta = await self.store.get_doc(self.key, _QUOTA_KIND, key)
+            if isinstance(meta, dict):
+                email = str(meta.get("email") or "").strip()
+                tag = str(inbound["tag"])
         if not email:
             # Panel sends the email as the path key. A UUID remembered from
             # the upsert maps to that email without listing the inbound.
@@ -3207,7 +3262,6 @@ class XrayDriver(CoreDriver):
                     detail = drop_errors[0]["message"] if drop_errors else "client is still live after delete"
                     raise AgentError("DELETE_INCOMPLETE", detail, 500)
 
-        inbound = await self.get_inbound(inbound_id)
         protocol = self._protocol_of(inbound)
         inbound_settings = inbound.get("settings") if isinstance(inbound.get("settings"), dict) else None
         await self._confirm_persisted_or_repair(
@@ -3268,14 +3322,16 @@ class XrayDriver(CoreDriver):
         return ""
 
     async def _forget_client_keys(self, keys: list[str]) -> None:
-        seen: set[str] = set()
-        for key in keys:
-            key = str(key or "").strip()
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            await self.store.delete_doc(self.key, _QUOTA_KIND, key)
-            await self.store.delete_doc(self.key, _DISABLED_KIND, key)
+        self._quota_cache_revision += 1
+        self._quota_index_cache = None
+        try:
+            for kind in (_QUOTA_KIND, _DISABLED_KIND):
+                doc_ids = await self.store.find_client_document_ids(self.key, kind, keys)
+                for doc_id in doc_ids:
+                    await self.store.delete_doc(self.key, kind, doc_id)
+        finally:
+            self._quota_cache_revision += 1
+            self._quota_index_cache = None
 
     async def reset_client_traffic(self, inbound_id: int | str, client_key: str) -> dict[str, Any]:
         inbound = await self.get_inbound(inbound_id)

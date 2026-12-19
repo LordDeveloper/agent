@@ -578,6 +578,28 @@ class DocumentStore:
             artifact = await session.get(CoreArtifact, (core, kind, str(doc_id)))
             return dict(artifact.data) if artifact else None
 
+    async def find_client_document_ids(self, core: str, kind: str, keys: list[str], *, password_alias: bool = False) -> list[str]:
+        """Find quota/disabled storage PKs without decoding every client document."""
+        if kind not in {QUOTA_KIND, DISABLED_KIND}:
+            raise ValueError("only client quota and disabled documents have client aliases")
+        wanted = sorted({str(key).strip() for key in keys if str(key).strip()})
+        found: set[str] = set()
+        async with self._runtime.reading() as session:
+            for offset in range(0, len(wanted), 200):
+                batch = wanted[offset:offset + 200]
+                aliases = [Client.id.in_(batch), Client.email.in_(batch)]
+                if password_alias and kind == DISABLED_KIND:
+                    aliases.append(Client.meta["password"].as_string().in_(batch))
+                stmt = select(Client.id, Client.scope).where(Client.core_id == core, or_(*aliases))
+                if kind == QUOTA_KIND:
+                    stmt = stmt.join(Quota, and_(Quota.core_id == Client.core_id, Quota.client_id == Client.id))
+                else:
+                    stmt = stmt.where(Client.role == "xray_disabled")
+                for client_id, scope in (await session.execute(stmt)).all():
+                    if row_visible(core, scope):
+                        found.add(str(client_id))
+        return sorted(found)
+
     async def get_server_shell(self, core: str, doc_id: str) -> dict[str, Any] | None:
         """Server config only. Does not load every user row."""
         async with self._runtime.reading() as session:

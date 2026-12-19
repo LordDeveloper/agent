@@ -1,0 +1,34 @@
+# Xray client CRUD latency (v0.4.310)
+
+The routing-worker changes in v0.4.309 did not remove unnecessary waits in Xray's native client CRUD path. This release addresses that path directly.
+
+## Removed work
+
+- Before calling the actual endpoint, `_api()` used to call `/api/stats/sys` for readiness. This could hold a healthy users API behind a slow stats endpoint. Normal requests now contact the requested endpoint directly; service start/repair remains lifecycle/bootstrap work. A stopped or unreachable core returns its actual API error instead of implicitly starting/repairing the service inside the request.
+- Single-client delete fetched a full live inbound/user list after removal merely to get protocol metadata. Update fetched that same list before editing. Both now read persisted inbound data; runtime-only updates use a targeted user query as a fallback.
+- Batch lookups and verification requested all inbound users when more than one email was supplied. They now use bounded, filtered queries for the requested emails. Normal client CRUD no longer needs a global user dump when the custom users API is available. Legacy HTTP API compatibility and exceptional persistence repair may still enumerate users.
+- Panel node-id alias lookup first checks the quota primary key. Disabled-record cleanup and deleted-user quota cleanup select matching storage IDs rather than decoding every document. Deleting by a protocol UUID also removes its quota under the distinct panel primary key.
+- The async HTTP path resolves endpoint/auth from the existing parsed config cache rather than reading/parsing the whole config twice synchronously. Credential changes still rotate the HTTP client.
+- A timed-out single remove is not automatically repeated. Server/transport errors on a bulk remove do not trigger a retry storm of per-user writes. HTTP transport timeouts are reported as `UPSTREAM_TIMEOUT`, including unknown write outcomes.
+
+Runtime verification and disk-persistence verification remain foreground requirements. An API error or a change that did not persist is not converted into a successful response. Delete uses the inbound mutation lock and checks ownership before mutation; release of an email on other inbounds is limited to the caller's scope.
+
+## Controlled reproduction
+
+With 1,000 unrelated users, a 150 ms artificial system-stats delay, a 500 ms artificial full-user-list delay, and cold readiness state for each operation, the same fake-core/database harness produced:
+
+| Operation | v0.4.309 (ms) | Fixed (ms) | Stats pings before → after | Full-user reads before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Create | 180 | 71 | 1 → 0 | 0 → 0 |
+| Update | 698 | 93 | 1 → 0 | 1 → 0 |
+| Delete | 687 | 37 | 1 → 0 | 1 → 0 |
+
+These demonstrate removed dependencies, not production network/core performance. No production host was connected. The regression test also makes system stats and unfiltered user reads sleep for 30 seconds; create/update/delete still finish within a one-second test deadline while checking runtime, persisted config and panel identity. A native `/users/add`, `/users/edit` or `/users/remove` endpoint that is itself slow still needs core-side diagnosis; this change does not conceal that by returning an early success or reducing its timeout.
+
+## Verification
+
+Eight new regression cases cover delayed global endpoints, targeted batch reads, unknown remove outcomes, HTTP timeout classification, real HTTP-client credential rotation without a stats ping, ownership before deletion, and alias cleanup without full document enumeration. The focused Xray/persistence/identity/database/release suite passed 84 tests; three privileged netfilter tests were skipped locally.
+
+Full-suite comparison against v0.4.309: 711 passed on the fixed checkout versus 703 on the baseline, with the same 37 failing test names, five skipped and one deselected on both revisions. The deselected cancellation test already hangs on the baseline. Existing failing tests were retained unchanged.
+
+Existing `X-RUNTIME` response headers and `xray api still waiting` / `xray api call finished` log lines report the actual upstream endpoint and duration if a native core request remains slow. Do not equate this local reproduction with a measured fix of a specific production server's 30-second latency.

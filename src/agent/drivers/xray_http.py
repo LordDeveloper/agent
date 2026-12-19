@@ -205,7 +205,7 @@ class XrayHttpClient:
                     response = await asyncio.wait_for(request, timeout=deadline)
                 else:
                     response = await request
-        except asyncio.TimeoutError as exc:
+        except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
             raise AgentError(
                 "UPSTREAM_TIMEOUT",
                 f"Xray HTTP API timed out [{route}]",

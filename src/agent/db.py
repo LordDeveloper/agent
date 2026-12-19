@@ -101,6 +101,9 @@ class Store:
     async def get_doc(self, core: str, kind: str, doc_id: str) -> dict[str, Any] | None:
         return await self._documents.get_doc(core, kind, doc_id)
 
+    async def find_client_document_ids(self, core: str, kind: str, keys: list[str], *, password_alias: bool = False) -> list[str]:
+        return await self._documents.find_client_document_ids(core, kind, keys, password_alias=password_alias)
+
     async def get_server_shell(self, core: str, doc_id: str) -> dict[str, Any] | None:
         return await self._documents.get_server_shell(core, doc_id)
 

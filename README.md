@@ -271,3 +271,8 @@ Version 0.4.309 keeps essential client data/configuration in the request and run
 L2TP/OpenVPN policy routing through the persistent worker, alongside WG/AWG.
 See [foreground data and background routing](docs/foreground-background-crud.md)
 for response status, polling, recovery, and validation details.
+
+Version 0.4.310 removes Xray stats preflights and full-user enumeration from
+normal client CRUD, uses targeted alias cleanup, and avoids repeated timed-out
+removes. See [Xray CRUD latency](docs/xray-crud-latency.md) for reproduction,
+validation, and remaining native-core latency limits.
