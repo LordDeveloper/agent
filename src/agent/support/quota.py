@@ -187,21 +187,23 @@ async def _enforce_xray(driver: Any) -> int:
 
     # The traffic worker already dumped user>>> . A second dump every 10s is
     # the call that makes the next panel request sit with zero bytes.
-    snapshot = None
-    cached = getattr(driver, "cached_usage_snapshot", None)
-    if callable(cached):
-        snapshot = cached()
-    if snapshot is None:
-        snapshot = await maybe_await(driver.usage_snapshot())
     traffic_by_email: dict[str, tuple[int, int]] = {}
     traffic_by_id: dict[str, tuple[int, int]] = {}
-
-    for inbound in snapshot.inbounds:
-        for client in inbound.clients:
-            if client.email:
-                traffic_by_email[str(client.email)] = (int(client.incoming), int(client.outgoing))
-            if client.id:
-                traffic_by_id[str(client.id)] = (int(client.incoming), int(client.outgoing))
+    # Panel-owned quotas still need disabled credentials removed, but do not
+    # need another full traffic dump just to decide enable/disable flags.
+    if local_volume_quota_enforced():
+        snapshot = None
+        cached = getattr(driver, "cached_usage_snapshot", None)
+        if callable(cached):
+            snapshot = cached()
+        if snapshot is None:
+            snapshot = await maybe_await(driver.usage_snapshot())
+        for inbound in snapshot.inbounds:
+            for client in inbound.clients:
+                if client.email:
+                    traffic_by_email[str(client.email)] = (int(client.incoming), int(client.outgoing))
+                if client.id:
+                    traffic_by_id[str(client.id)] = (int(client.incoming), int(client.outgoing))
 
     disabled_index = await _disabled_client_index(driver)
 

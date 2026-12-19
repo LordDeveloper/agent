@@ -2089,21 +2089,32 @@ class BandwidthManager:
         except OSError:
             self._disk_mtime = 0
 
-    def reload_from_disk(self) -> None:
+    def reload_from_disk(self) -> bool:
         """Pick up status written by the other process (API or worker)."""
         path = self._task_path()
         try:
             mtime = path.stat().st_mtime_ns if path.is_file() else 0
         except OSError:
-            return
+            return False
         if mtime == self._disk_mtime:
-            return
+            return False
         self._load_tasks()
         self._disk_mtime = mtime
+        return True
+
+    def wake_from_disk(self) -> bool:
+        """Wake only for externally queued work, never for worker status writes."""
+        if not self.reload_from_disk():
+            return False
+        pending = any(row.get("status") == "queued" for row in self._tasks.values())
+        if pending:
+            self._wake.set()
+        return pending
 
     def _enqueue(self, client_ids: list[str], *, action: str, core: str, interface: str) -> dict[str, Any]:
         if not _core_may_enqueue(core):
             return {"status": "unsupported", "generation": self.generation, "task": None}
+        self.reload_from_disk()
         self.generation += 1
         now = time.time()
         ids = [item for item in client_ids if item] or ["*"]

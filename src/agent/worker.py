@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import signal
-from pathlib import Path
 
 from agent import __version__
 from agent.config import AgentSettings, load_settings
@@ -24,38 +23,18 @@ async def watch_task_files(settings: AgentSettings, stop: asyncio.Event) -> None
     from agent.support.bandwidth import get_manager
     from agent.support.egress_tasks import get_scheduler
 
-    egress_path = Path(settings.data_dir) / "egress" / "tasks.json"
-    bandwidth_path = Path(settings.data_dir) / "bandwidth" / "tasks.json"
-    seen = {
-        egress_path: _mtime(egress_path),
-        bandwidth_path: _mtime(bandwidth_path),
-    }
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=1.0)
             return
         except asyncio.TimeoutError:
             pass
-        egress_mtime = _mtime(egress_path)
-        if seen.get(egress_path) != egress_mtime:
-            seen[egress_path] = egress_mtime
-            scheduler = get_scheduler()
-            if scheduler is not None:
-                for core in ("wireguard", "amnezia"):
-                    scheduler.enqueue(core)
-        bandwidth_mtime = _mtime(bandwidth_path)
-        if seen.get(bandwidth_path) != bandwidth_mtime:
-            seen[bandwidth_path] = bandwidth_mtime
-            manager = get_manager()
-            if manager is not None:
-                manager.reconcile()
-
-
-def _mtime(path: Path) -> int:
-    try:
-        return path.stat().st_mtime_ns if path.is_file() else 0
-    except OSError:
-        return 0
+        scheduler = get_scheduler()
+        if scheduler is not None:
+            scheduler.wake_from_disk()
+        manager = get_manager()
+        if manager is not None:
+            manager.wake_from_disk()
 
 
 async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None:

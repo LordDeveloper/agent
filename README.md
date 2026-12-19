@@ -261,3 +261,8 @@ AmneziaWG, L2TP and OpenVPN, batches Xray quota writes and alias cleanup, and
 keeps the Xray quota cache current after successful writes. See
 [benchmarks and diagnosis](docs/client-crud-performance.md) for reproducible
 measurements and production latency troubleshooting.
+
+Version 0.4.308 fixes task-file feedback that repeatedly reapplied routing and
+bandwidth work, adds traffic-sampling backpressure, and reduces redundant idle
+and health probes. See [worker CPU fixes](docs/idle-cpu-performance.md) for the
+reproduction, validation, and limits of the IPsec diagnosis.

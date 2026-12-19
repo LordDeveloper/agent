@@ -73,17 +73,32 @@ class EgressScheduler:
         except OSError:
             self._disk_mtime = 0
 
-    def reload_from_disk(self) -> None:
+    def reload_from_disk(self) -> bool:
         """Pick up status written by the other process (API or worker)."""
         path = self._path()
         try:
             mtime = path.stat().st_mtime_ns if path.is_file() else 0
         except OSError:
-            return
+            return False
         if mtime == self._disk_mtime:
-            return
+            return False
         self._load()
         self._disk_mtime = mtime
+        return True
+
+    def wake_from_disk(self) -> bool:
+        """Consume API queue changes without enqueueing our own status writes."""
+        if not self.reload_from_disk():
+            return False
+        cores = {
+            str(row.get("core") or "") for row in self._tasks.values()
+            if row.get("status") == "queued"
+        } & {"wireguard", "amnezia"}
+        for core in cores:
+            self._plans[core] = {"only_ids": None}
+        if cores:
+            self._wake.set()
+        return bool(cores)
 
     def _lock(self, core: str) -> asyncio.Lock:
         lock = self._core_locks.get(core)
@@ -99,6 +114,7 @@ class EgressScheduler:
         only_ids: set[str] | None = None,
         drop_keys: list[str] | None = None,
     ) -> dict[str, Any]:
+        self.reload_from_disk()
         self.generation += 1
         now = time.time()
         core_name = str(core or "").strip() or "wireguard"

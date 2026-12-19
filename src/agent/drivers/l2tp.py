@@ -1006,9 +1006,14 @@ class L2tpDriver(CoreDriver):
 
     async def usage_snapshot(self) -> UsageSnapshotModel:
         # Billing reads the live PPP counters. The stored document is not the counter.
-        sessions = await self._collect_ppp_sessions()
+        servers = filter_visible(await self.list_servers(), self.key)
+        has_users = any(
+            isinstance(user, dict) and record_is_enabled(user)
+            for server in servers for user in server.get('users') or []
+        )
+        sessions = await self._collect_ppp_sessions() if has_users else {}
         rows: list[InboundUsageModel] = []
-        for server in filter_visible(await self.list_servers(), self.key):
+        for server in servers:
             clients = []
             for user in server.get('users') or []:
                 if not isinstance(user, dict) or not record_is_enabled(user):
