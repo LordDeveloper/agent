@@ -253,3 +253,11 @@ GET /api/v1/cores/wireguard/peers/{email}/ips
 ```
 
 Stats (`/stats/snapshot`) still use a shared billing DTO (`inbounds[].clients[]`) so the bot can read counters the same way for every core.
+
+## Client CRUD performance
+
+Version 0.4.307 removes per-client SELECTs from parent updates across WireGuard,
+AmneziaWG, L2TP and OpenVPN, batches Xray quota writes and alias cleanup, and
+keeps the Xray quota cache current after successful writes. See
+[benchmarks and diagnosis](docs/client-crud-performance.md) for reproducible
+measurements and production latency troubleshooting.

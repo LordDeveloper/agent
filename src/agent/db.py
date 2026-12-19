@@ -122,8 +122,8 @@ class Store:
         kind: str,
         puts: list[tuple[str, dict[str, Any]]],
         deletes: list[str] | None = None,
-    ) -> None:
-        await self._documents.write_docs(core, kind, puts, deletes)
+    ) -> dict[str, dict[str, Any]] | None:
+        return await self._documents.write_docs(core, kind, puts, deletes)
 
     async def backup_database(self, dest: Path) -> None:
         import sqlite3

@@ -20,6 +20,7 @@ from agent.audit import AuditLog
 from agent.auth_scope import DEFAULT_SCOPE, current_scope, scope_is_enforced
 from agent.config import AgentSettings, XraySettings
 from agent.db import Store
+from agent.database.json_codec import decode_json
 from agent.drivers.base import CoreDriver
 from agent.drivers.xray_http import XrayHttpClient, retain_fresh_online_ips
 from agent.errors import AgentError
@@ -225,6 +226,7 @@ class XrayDriver(CoreDriver):
         self._usage_waiters = 0
         self._usage_cache: tuple[float, UsageSnapshotModel] | None = None
         self._quota_index_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
+        self._quota_cache_revision = 0
         # id/uuid/password → email, so a later GET does not list every user.
         self._identity_email: dict[str, str] = {}
 
@@ -2741,8 +2743,34 @@ class XrayDriver(CoreDriver):
                     deletes.append(alias)
         if not puts and not deletes:
             return
+        cached = self._quota_index_cache
+        self._quota_cache_revision += 1
+        revision = self._quota_cache_revision
         self._quota_index_cache = None
-        await self.store.write_docs(self.key, _QUOTA_KIND, puts, deletes)
+        try:
+            committed = await self.store.write_docs(self.key, _QUOTA_KIND, puts, deletes)
+        except BaseException:
+            self._quota_cache_revision += 1
+            self._quota_index_cache = None
+            raise
+        unchanged = revision == self._quota_cache_revision
+        self._quota_cache_revision += 1
+        self._quota_index_cache = None
+        # A normal single-client write must not force the next request to load
+        # every quota again. Keep the original TTL so external worker changes
+        # are still picked up, and never publish across a concurrent mutation.
+        if cached is not None and unchanged and isinstance(committed, dict):
+            index = dict(cached[1])
+            for key in [doc_id for doc_id, _ in puts] + deletes:
+                previous = index.get(f"n:{key}") or index.get(f"i:{key}")
+                if previous is not None and str(previous.get("node_id") or previous.get("id") or "") == key:
+                    for alias in self._quota_aliases(previous):
+                        if index.get(alias) is previous:
+                            index.pop(alias, None)
+            for row in committed.values():
+                for alias in self._quota_aliases(row):
+                    index[alias] = row
+            self._quota_index_cache = (cached[0], index)
 
     def _stamp_disabled_client(self, client: dict[str, Any]) -> dict[str, Any]:
         row = normalize_xray_client(client)
@@ -2933,23 +2961,33 @@ class XrayDriver(CoreDriver):
         wanted = {str(key).strip() for key in keys if str(key).strip()}
         if not wanted:
             return
+        self._quota_cache_revision += 1
         self._quota_index_cache = None
-        for row in await self.store.list_docs(self.key, _QUOTA_KIND):
-            if not isinstance(row, dict):
-                continue
-            cid = str(row.get("id") or "").strip()
-            email = str(row.get("email") or "").strip()
-            legacy_agent_id = str(row.get("agent_id") or "").strip()
-            panel_node_id = str(row.get("node_id") or "").strip()
-            doc_id = cid or legacy_agent_id or email
-            if doc_id and (
-                cid in wanted
-                or email in wanted
-                or legacy_agent_id in wanted
-                or panel_node_id in wanted
-                or doc_id in wanted
-            ):
-                await self.store.delete_doc(self.key, _QUOTA_KIND, doc_id)
+        try:
+            for row in await self.store.list_docs(self.key, _QUOTA_KIND):
+                if not isinstance(row, dict):
+                    continue
+                cid = str(row.get("id") or "").strip()
+                email = str(row.get("email") or "").strip()
+                legacy_agent_id = str(row.get("agent_id") or "").strip()
+                panel_node_id = str(row.get("node_id") or "").strip()
+                doc_id = panel_node_id or cid or legacy_agent_id or email
+                if doc_id and wanted.intersection({cid, email, legacy_agent_id, panel_node_id, doc_id}):
+                    # delete_doc applies the caller's ownership check. This
+                    # cleanup can match legacy aliases owned by another token.
+                    await self.store.delete_doc(self.key, _QUOTA_KIND, doc_id)
+        finally:
+            self._quota_cache_revision += 1
+            self._quota_index_cache = None
+
+    @staticmethod
+    def _quota_aliases(row: dict[str, Any]) -> list[str]:
+        return [
+            f"{prefix}:{value}"
+            for field, prefix in (("id", "i"), ("email", "e"), ("agent_id", "a"),
+                                  ("node_id", "n"), ("client_link_uuid", "l"))
+            if (value := str(row.get(field) or "").strip())
+        ]
 
     async def _quota_index(self) -> dict[str, dict[str, Any]]:
         cached = self._quota_index_cache
@@ -2957,6 +2995,7 @@ class XrayDriver(CoreDriver):
         if cached is not None and now - cached[0] < _QUOTA_INDEX_TTL:
             return cached[1]
         index: dict[str, dict[str, Any]] = {}
+        revision = self._quota_cache_revision
         try:
             rows = await self.store.list_docs(self.key, _QUOTA_KIND)
         except Exception:
@@ -2964,22 +3003,10 @@ class XrayDriver(CoreDriver):
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            cid = str(row.get("id") or "").strip()
-            email = str(row.get("email") or "").strip()
-            legacy_agent_id = str(row.get("agent_id") or "").strip()
-            panel_node_id = str(row.get("node_id") or "").strip()
-            link_id = str(row.get("client_link_uuid") or "").strip()
-            if cid:
-                index[f"i:{cid}"] = row
-            if email:
-                index[f"e:{email}"] = row
-            if legacy_agent_id:
-                index[f"a:{legacy_agent_id}"] = row
-            if panel_node_id:
-                index[f"n:{panel_node_id}"] = row
-            if link_id:
-                index[f"l:{link_id}"] = row
-        self._quota_index_cache = (now, index)
+            for alias in self._quota_aliases(row):
+                index[alias] = row
+        if revision == self._quota_cache_revision:
+            self._quota_index_cache = (now, index)
         return index
 
     async def _with_stored_quota(self, client: dict[str, Any], *, include_flags: bool) -> dict[str, Any]:
@@ -3422,7 +3449,7 @@ class XrayDriver(CoreDriver):
                 return cached[3]
         try:
             raw = await aiofs.read_text(path)
-            data = json.loads(raw)
+            data = await decode_json(raw)
         except (OSError, json.JSONDecodeError) as exc:
             raise AgentError("VALIDATION_ERROR", f"Invalid Xray config JSON: {exc}", 422) from exc
         if not isinstance(data, dict):

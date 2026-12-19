@@ -160,14 +160,29 @@ class DocumentStore:
                 Client.parent_server_core_id == core,
                 Client.parent_server_id == parent_id,
             )
-        existing_ids = [
-            str(item)
+        existing = {
+            str(item.id): item
             for item in (
                 await session.execute(
-                    select(Client.id).where(Client.core_id == core, *parent_filter)
+                    select(Client).where(Client.core_id == core, *parent_filter)
                 )
             ).scalars().all()
-        ]
+        }
+        existing_ids = set(existing)
+        # Keep strong references to the loaded rows: SQLAlchemy's identity map
+        # is weak. Loading only ids still caused one SELECT per unchanged peer.
+        # Also load incoming ids from other parents before treating them as new.
+        incoming_ids = {
+            str(member.get("node_id") or member.get("id") or "").strip()
+            for member in members
+        } - {""}
+        missing = sorted(incoming_ids - existing_ids)
+        for offset in range(0, len(missing), 400):
+            batch = missing[offset:offset + 400]
+            rows = (
+                await session.execute(select(Client).where(Client.core_id == core, Client.id.in_(batch)))
+            ).scalars().all()
+            existing.update((str(row.id), row) for row in rows)
         keep: set[str] = set()
         for member in members:
             client_id = str(member.get("node_id") or member.get("id") or "").strip()
@@ -184,13 +199,16 @@ class DocumentStore:
                 role=role,
                 client_id=client_id,
                 scope=scope,
+                existing=existing,
             )
         stale = [item for item in existing_ids if item not in keep]
         if not stale:
             return
-        await session.execute(
-            delete(Client).where(Client.core_id == core, Client.id.in_(stale))
-        )
+        for offset in range(0, len(stale), 400):
+            await session.execute(
+                delete(Client).where(Client.core_id == core, Client.id.in_(stale[offset:offset + 400]))
+                .execution_options(synchronize_session=False)
+            )
 
     async def _member_id(self, member: dict[str, Any], *, fallback: str = "") -> str:
         return str(member.get("node_id") or member.get("id") or fallback or "").strip()
@@ -207,6 +225,8 @@ class DocumentStore:
         role: str,
         client_id: str | None = None,
         scope: str | None = None,
+        existing: dict[str, Client] | None = None,
+        meta_override: dict[str, Any] | None = None,
     ) -> None:
         client_id = str(client_id or await self._member_id(member) or "").strip()
         if not client_id:
@@ -237,7 +257,9 @@ class DocumentStore:
                 meta["id"] = member.get("id")
             if member.get("node_id") is not None:
                 meta["node_id"] = member.get("node_id")
-        row = await session.get(Client, (core, client_id))
+        if meta_override is not None:
+            meta = meta_override
+        row = existing.get(client_id) if existing is not None else await session.get(Client, (core, client_id))
         if row is None:
             row = Client(
                 core_id=core,
@@ -258,6 +280,8 @@ class DocumentStore:
                 updated_at=_now(),
             )
             session.add(row)
+            if existing is not None:
+                existing[client_id] = row
         else:
             if not row_visible(core, row.scope):
                 return
@@ -301,11 +325,15 @@ class DocumentStore:
             row.meta = meta
             row.updated_at = _now()
 
-    async def _save_quota_doc(self, session, core: str, doc_id: str, data: dict[str, Any]) -> None:
+    async def _save_quota_doc(
+        self, session, core: str, doc_id: str, data: dict[str, Any], *,
+        clients: dict[str, Client] | None = None,
+        quotas: dict[str, Quota] | None = None,
+    ) -> None:
         client_id = str(doc_id or data.get("node_id") or data.get("id") or "").strip()
         if not client_id:
             return
-        existing = await session.get(Client, (core, client_id))
+        existing = clients.get(client_id) if clients is not None else await session.get(Client, (core, client_id))
         if existing is not None and not row_visible(core, existing.scope):
             return
         quota_meta = {
@@ -335,11 +363,11 @@ class DocumentStore:
             parent_id=None,
             role="quota",
             client_id=client_id,
+            existing=clients,
+            meta_override=quota_meta,
         )
-        client_row = await session.get(Client, (core, client_id))
-        if client_row is not None and dict(client_row.meta or {}) != quota_meta:
-            client_row.meta = quota_meta
-        await session.flush()
+        if quotas is None:
+            await session.flush()
         volume = data.get("volume")
         try:
             volume = int(volume) if volume is not None else None
@@ -347,7 +375,7 @@ class DocumentStore:
             volume = None
         if volume is not None and volume < 0:
             volume = None
-        row = await session.get(Quota, (core, client_id))
+        row = quotas.get(client_id) if quotas is not None else await session.get(Quota, (core, client_id))
         if row is None:
             row = Quota(
                 core_id=core,
@@ -365,18 +393,25 @@ class DocumentStore:
                 updated_at=_now(),
             )
             session.add(row)
+            if quotas is not None:
+                quotas[client_id] = row
         else:
-            row.volume = volume
-            row.baseline_incoming = int(data.get("_incoming") or 0)
-            row.baseline_outgoing = int(data.get("_outgoing") or 0)
-            row.expires_at = data.get("expires_at")
-            row.max_connection = data.get("max_connection")
-            row.inbound_id = str(data.get("inbound_id") or "").strip() or None
-            row.inbound_tag = str(data.get("inbound_tag") or "").strip() or None
-            row.email = str(data.get("email") or "").strip() or None
-            row.protocol_id = str(data.get("client_link_uuid") or data.get("id") or "").strip() or None
-            row.is_enabled = 1 if data.get("is_enabled", True) else 0
-            row.updated_at = _now()
+            values = {
+                "volume": volume,
+                "baseline_incoming": int(data.get("_incoming") or 0),
+                "baseline_outgoing": int(data.get("_outgoing") or 0),
+                "expires_at": data.get("expires_at"),
+                "max_connection": data.get("max_connection"),
+                "inbound_id": str(data.get("inbound_id") or "").strip() or None,
+                "inbound_tag": str(data.get("inbound_tag") or "").strip() or None,
+                "email": str(data.get("email") or "").strip() or None,
+                "protocol_id": str(data.get("client_link_uuid") or data.get("id") or "").strip() or None,
+                "is_enabled": 1 if data.get("is_enabled", True) else 0,
+            }
+            if any(getattr(row, key) != value for key, value in values.items()):
+                for key, value in values.items():
+                    setattr(row, key, value)
+                row.updated_at = _now()
 
     async def _save_disabled(self, session, core: str, doc_id: str, data: dict[str, Any]) -> None:
         existing = await session.get(Client, (core, str(doc_id)))
@@ -671,8 +706,8 @@ class DocumentStore:
         kind: str,
         puts: list[tuple[str, dict[str, Any]]],
         deletes: list[str] | None = None,
-    ) -> None:
-        await self._runtime.retry_locked(
+    ) -> dict[str, dict[str, Any]] | None:
+        return await self._runtime.retry_locked(
             lambda: self._write_docs_once(core, kind, puts, deletes or [])
         )
 
@@ -682,12 +717,30 @@ class DocumentStore:
         kind: str,
         puts: list[tuple[str, dict[str, Any]]],
         deletes: list[str],
-    ) -> None:
+    ) -> dict[str, dict[str, Any]] | None:
         async with self._runtime.writing() as session:
             await self._ensure_core(session, core)
+            clients: dict[str, Client] | None = None
+            quotas: dict[str, Quota] | None = None
+            if kind == QUOTA_KIND:
+                clients, quotas = {}, {}
+                ids = sorted({
+                    str(doc_id or data.get("node_id") or data.get("id") or "").strip()
+                    for doc_id, data in puts
+                } - {""})
+                for offset in range(0, len(ids), 400):
+                    batch = ids[offset:offset + 400]
+                    client_rows = (await session.execute(
+                        select(Client).where(Client.core_id == core, Client.id.in_(batch))
+                    )).scalars().all()
+                    clients.update((str(row.id), row) for row in client_rows)
+                    quota_rows = (await session.execute(
+                        select(Quota).where(Quota.core_id == core, Quota.client_id.in_(batch))
+                    )).scalars().all()
+                    quotas.update((str(row.client_id), row) for row in quota_rows)
             for doc_id, data in puts:
                 if kind == QUOTA_KIND:
-                    await self._save_quota_doc(session, core, str(doc_id), data)
+                    await self._save_quota_doc(session, core, str(doc_id), data, clients=clients, quotas=quotas)
                 elif kind == "interface":
                     await self._save_interface(session, core, str(doc_id), data)
                 elif kind == "server":
@@ -696,16 +749,39 @@ class DocumentStore:
                     await self._save_disabled(session, core, str(doc_id), data)
                 else:
                     await self._save_artifact(session, core, kind, str(doc_id), data)
-            for doc_id in deletes:
+            # Flush all staged rows together, including FK owners, before
+            # deleting aliases. No round trip or flush per quota in a batch.
+            await session.flush()
+            if kind in {QUOTA_KIND, DISABLED_KIND}:
+                ids = list(dict.fromkeys(str(doc_id) for doc_id in deletes))
+                for offset in range(0, len(ids), 400):
+                    batch = ids[offset:offset + 400]
+                    if kind == QUOTA_KIND:
+                        await session.execute(
+                            delete(Quota).where(Quota.core_id == core, Quota.client_id.in_(batch))
+                            .execution_options(synchronize_session=False)
+                        )
+                    await session.execute(
+                        delete(Client).where(Client.core_id == core, Client.id.in_(batch))
+                        .execution_options(synchronize_session=False)
+                    )
+                await session.commit()
                 if kind == QUOTA_KIND:
-                    await session.execute(delete(Quota).where(Quota.core_id == core, Quota.client_id == str(doc_id)))
-                    await session.execute(delete(Client).where(Client.core_id == core, Client.id == str(doc_id)))
-                elif kind == "interface":
+                    # Return the committed projection, including any existing
+                    # row that ownership checks prevented us from changing.
+                    # Callers can update their cache without another SELECT.
+                    removed = set(ids)
+                    return {
+                        client_id: self._quota_as_document(quota, clients[client_id])
+                        for client_id, quota in quotas.items()
+                        if client_id not in removed and client_id in clients
+                    }
+                return
+            for doc_id in deletes:
+                if kind == "interface":
                     await session.execute(delete(Interface).where(Interface.core_id == core, Interface.id == str(doc_id)))
                 elif kind == "server":
                     await session.execute(delete(Server).where(Server.core_id == core, Server.id == str(doc_id)))
-                elif kind == DISABLED_KIND:
-                    await session.execute(delete(Client).where(Client.core_id == core, Client.id == str(doc_id)))
                 else:
                     await session.execute(
                         delete(CoreArtifact).where(
