@@ -266,3 +266,8 @@ Version 0.4.308 fixes task-file feedback that repeatedly reapplied routing and
 bandwidth work, adds traffic-sampling backpressure, and reduces redundant idle
 and health probes. See [worker CPU fixes](docs/idle-cpu-performance.md) for the
 reproduction, validation, and limits of the IPsec diagnosis.
+
+Version 0.4.309 keeps essential client data/configuration in the request and runs
+L2TP/OpenVPN policy routing through the persistent worker, alongside WG/AWG.
+See [foreground data and background routing](docs/foreground-background-crud.md)
+for response status, polling, recovery, and validation details.

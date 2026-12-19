@@ -1955,20 +1955,24 @@ def schedule_bandwidth(
     return manager.reconcile()
 
 
-def with_provisioning(payload: dict[str, Any], *client_ids: Any) -> dict[str, Any]:
+def with_provisioning(payload: dict[str, Any], *client_ids: Any, core: str | None = None) -> dict[str, Any]:
     """Attach background-task state without waiting for it.
 
-    ``provisioning_status`` describes the essential client configuration.
-    Bandwidth failure stays in ``background_tasks`` and does not flip success.
+    Data/auth publication is complete; routing may still be pending or failed.
+    Bandwidth failure stays in ``background_tasks`` and does not flip data success.
     """
     manager = get_manager()
     status = "not_required"
     if manager is not None:
         status = manager.bandwidth_status([str(item) for item in client_ids if item])
+    from agent.support.egress_tasks import routing_status
+
+    routing = routing_status(list(client_ids), core=core)
     return {
         **payload,
-        "provisioning_status": "completed",
-        "background_tasks": {"bandwidth": status},
+        "data_status": "completed",
+        "provisioning_status": routing if routing in {"pending", "running", "failed"} else "completed",
+        "background_tasks": {"routing": routing, "bandwidth": status},
     }
 
 

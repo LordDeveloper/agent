@@ -808,6 +808,8 @@ class OpenVpnDriver(CoreDriver):
         self._ensure_user_exit_interface(user)
 
         server.setdefault('users', []).append(user)
+        if str(server.get('subnet') or '') != subnet_before:
+            server['_pending_pool_subnet'] = str(server.get('subnet') or '')
         await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
         await self.audit.record('create', f'{self.key}/user/{user.get("id")}')
         if apply:
@@ -864,13 +866,18 @@ class OpenVpnDriver(CoreDriver):
                     clear_disabled_metadata(merged)
                 self._ensure_user_exit_interface(merged)
                 server['users'][idx] = merged
+                if str(server.get('subnet') or '') != subnet_before:
+                    server['_pending_pool_subnet'] = str(server.get('subnet') or '')
                 await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
                 if apply:
                     await self._commit_after_user_change(server, subnet_before)
                 return merged
         raise AgentError('CONFIG_NOT_FOUND', f'OpenVPN user [{user_id}] not found', 404)
 
-    async def delete_user(self, server_id: int | str, user_id: str, *, apply: bool = True) -> bool:
+    async def delete_user(self, server_id: int | str, user_id: str, *, apply: bool = True, hold_lock: bool = True) -> bool:
+        if hold_lock:
+            async with self._server_locks.lock(str(server_id)):
+                return await self.delete_user(server_id, user_id, apply=apply, hold_lock=False)
         server = await self.get_server(server_id)
         _ensure_openvpn_cursor(server)
         users = server.get('users') or []
@@ -903,8 +910,16 @@ class OpenVpnDriver(CoreDriver):
         started = time.perf_counter()
         subnet_changed = str(server.get('subnet') or '') != str(subnet_before or '')
         if subnet_changed:
-            await self._apply_all_configs()
-            await self._ensure_services(start=True, restart=True, only_ids=[server.get('id')])
+            from agent.support.egress_tasks import schedule_egress
+
+            await self._apply_server_auth_files(server)
+            queued = schedule_egress(self.key, restart_ids=[str(server.get('id'))])
+            from agent.support.bandwidth import schedule_bandwidth
+
+            schedule_bandwidth(core=self.key)
+            if queued is None:
+                await self._apply_all_configs()
+                await self._ensure_services(start=True, restart=True, only_ids=[server.get('id')])
         else:
             await self._commit_user_runtime(server)
         log.info(
@@ -914,6 +929,30 @@ class OpenVpnDriver(CoreDriver):
             subnet_changed,
             int((time.perf_counter() - started) * 1000),
         )
+
+    async def _apply_pool_changes(self, server_ids: list[str]) -> None:
+        """Apply queued pool growth without rewriting foreground auth files."""
+        from agent.support import aiofs
+        from agent.dns_leak import preferred_client_dns
+
+        wanted = set(server_ids)
+        dns_servers = await preferred_client_dns()
+        applied = {}
+        for server in await self.list_servers():
+            if str(server.get('id')) not in wanted:
+                continue
+            instance = instance_name_for_server(server)
+            server_dir = _SYSTEM_SERVER_ROOT / instance
+            content = render_server_conf(server, server_dir=server_dir,
+                                         auth_script=server_dir / 'auth-verify.sh', dns_servers=dns_servers)
+            content = self._with_conf_listen_port(content, int(server.get('listen_port') or 1194))
+            await aiofs.atomic_write(_SYSTEM_SERVER_ROOT / f'{instance}.conf', content)
+            await aiofs.atomic_write(self._staging_dir() / f'{instance}.conf', content)
+            applied[str(server.get('id'))] = str(server.get('subnet') or '')
+        if applied:
+            await self._ensure_services(start=True, restart=True, only_ids=list(applied))
+            for server_id, subnet in applied.items():
+                await self.store.put_doc(self.key, 'pool_runtime', server_id, {'subnet': subnet})
 
     async def batch_users(
         self,
@@ -1706,10 +1745,30 @@ class OpenVpnDriver(CoreDriver):
         return openvpn_servers_as_interfaces(servers)
 
     async def _sync_peer_egress(self) -> None:
+        from agent.support.egress_tasks import schedule_egress, ensure_routing_applied
+        from agent.support.bandwidth import schedule_bandwidth
+
+        if schedule_egress(self.key) is None:
+            ensure_routing_applied(self.key, await self._apply_peer_egress())
+        schedule_bandwidth(core=self.key)
+
+    async def _apply_peer_egress(self, interfaces=None, *, drop_keys=None) -> dict[str, Any]:
         try:
             from agent.support.peer_egress import reconcile_core_egress
 
-            await reconcile_core_egress(
+            # The desired pool is recorded in the same DB commit as the user.
+            # A process exit between that commit and queueing cannot strand it.
+            pending = []
+            for server in await self.list_servers():
+                target = server.get('_pending_pool_subnet')
+                if not target or target != server.get('subnet'):
+                    continue
+                applied = await self.store.get_doc(self.key, 'pool_runtime', str(server.get('id'))) or {}
+                if applied.get('subnet') != target:
+                    pending.append(str(server.get('id')))
+            if pending:
+                await self._apply_pool_changes(pending)
+            return await reconcile_core_egress(
                 self.store,
                 self.key,
                 await self._egress_interfaces(),
@@ -1717,6 +1776,4 @@ class OpenVpnDriver(CoreDriver):
             )
         except Exception:
             log.exception('openvpn peer egress reconcile failed')
-        from agent.support.bandwidth import schedule_bandwidth
-
-        schedule_bandwidth(core=self.key)
+            raise

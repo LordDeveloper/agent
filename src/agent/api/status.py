@@ -1,9 +1,30 @@
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Query
+from typing import Literal
 
 from agent.support.bandwidth import read_status
 from agent.support.sysstatus import collect_system_status
 
 router = APIRouter(tags=["status"])
+
+
+@router.get("/status/routing")
+async def status_routing(
+    request: Request,
+    core: Literal["wireguard", "amnezia", "l2tp", "openvpn", "xray"] | None = Query(None),
+    client_id: str | None = Query(None),
+):
+    from agent.auth_scope import row_visible
+    from agent.support.egress_tasks import get_scheduler
+
+    scheduler = get_scheduler()
+    if scheduler is None:
+        return {"success": True, "status": "not_required", "tasks": []}
+    status = scheduler.status_for([client_id] if client_id else None, core=core)
+    tasks = [dict(row) for row in scheduler._tasks.values()
+             if (core is None or row.get("core") == core)
+             and row_visible(str(row.get("core") or "wireguard"), row.get("scope"))
+             and (not client_id or row.get("client_id") in {client_id, "*"})]
+    return {"success": True, "status": status, "tasks": tasks, "generation": scheduler.generation}
 
 
 @router.get("/status/sys")

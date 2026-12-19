@@ -4,12 +4,16 @@ from fastapi import APIRouter, Depends, Request
 
 from agent.api.lifecycle import attach_lifecycle, health_payload
 from agent.auth_scope import filter_visible
-from agent.support.bandwidth import with_provisioning
+from agent.support.bandwidth import with_provisioning as _with_provisioning
 from agent.drivers.l2tp import L2tpDriver
 from agent.errors import AgentError, raise_agent_error
 from agent.models import L2tpServerPayload, L2tpUserPayload
 from agent.registry import CoreRegistry
 from agent.traffic.service import TrafficService
+
+def with_provisioning(payload: dict[str, Any], *client_ids: Any) -> dict[str, Any]:
+    return _with_provisioning(payload, *client_ids, core="l2tp")
+
 
 router = APIRouter(prefix='/cores/l2tp', tags=['l2tp'])
 

@@ -36,7 +36,7 @@ async def test_routing_status_does_not_feed_back_into_the_queue(tmp_path):
     assert worker.wake_from_disk()
     await worker._drain(asyncio.Event())
     assert len(calls) == 2
-    assert worker._tasks["peer-a"]["status"] == "completed"
+    assert worker._tasks["wireguard:default:peer-a"]["status"] == "completed"
     assert not worker.wake_from_disk()
 
 

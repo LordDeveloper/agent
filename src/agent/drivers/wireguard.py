@@ -3463,13 +3463,14 @@ class WireGuardDriver(CoreDriver):
         from agent.support.peer_egress import reconcile_core_egress
 
         rows = interfaces if interfaces is not None else await self.list_interfaces()
-        await reconcile_core_egress(
+        report = await reconcile_core_egress(
             self.store,
             self.key,
             rows,
             data_dir=self.settings.data_dir,
         )
         await self._sync_linked_l2tp(drop_keys=drop_keys)
+        return report
 
     async def _sync_bandwidth(self, *client_ids: str) -> None:
         # Traffic control is desired-state work. The request must not wait for it.
@@ -3484,3 +3485,4 @@ class WireGuardDriver(CoreDriver):
             await L2tpDriver(self.settings, self.audit, self.store).reconcile_runtime(drop_keys=drop_keys)
         except Exception:
             log.exception("linked l2tp companion reconcile failed")
+            raise

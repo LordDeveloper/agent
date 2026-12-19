@@ -802,10 +802,12 @@ class L2tpDriver(CoreDriver):
             with RuntimeTrace.span('l2tp.chap'):
                 await self._write_chap_secrets()
             pending = list(touches or [])
-            if pending:
-                with RuntimeTrace.span('l2tp.user_egress'):
+            with RuntimeTrace.span('l2tp.user_egress'):
+                from agent.support.egress_tasks import schedule_egress
+
+                queued = schedule_egress(self.key, *[touch.user.get('id') for touch in pending])
+                if queued is None and pending:
                     await self._apply_user_egress(pending)
-                with RuntimeTrace.span('l2tp.egress_script'):
                     await self._refresh_egress_script()
         except Exception as exc:
             error = str(exc)
@@ -1198,6 +1200,14 @@ class L2tpDriver(CoreDriver):
             user['exit_interface'] = current
 
     async def _sync_peer_egress(self, drop_keys: list[str] | None = None) -> None:
+        from agent.support.egress_tasks import schedule_egress, ensure_routing_applied
+        from agent.support.bandwidth import schedule_bandwidth
+
+        if schedule_egress(self.key, drop_keys=drop_keys) is None:
+            ensure_routing_applied(self.key, await self._apply_peer_egress(drop_keys=drop_keys))
+        schedule_bandwidth(core=self.key)
+
+    async def _apply_peer_egress(self, interfaces=None, *, drop_keys: list[str] | None = None) -> dict[str, Any]:
         try:
             from agent.support.l2tp_companion import sync_companions
             from agent.support.peer_egress import reconcile_core_egress
@@ -1213,18 +1223,17 @@ class L2tpDriver(CoreDriver):
                 # _apply_all_configs or restart xl2tpd/ipsec from here.
                 await self._write_stack_configs()
 
-            await reconcile_core_egress(
+            report = await reconcile_core_egress(
                 self.store,
                 self.key,
                 await self._egress_interfaces(),
                 data_dir=self.settings.data_dir,
             )
             await self._install_ppp_egress_hook()
+            return report
         except Exception:
             log.exception('l2tp peer egress reconcile failed')
-        from agent.support.bandwidth import schedule_bandwidth
-
-        schedule_bandwidth(core=self.key)
+            raise
 
     async def _install_ppp_egress_hook(self) -> None:
         """Re-apply peer egress when a PPP session comes up (pppN appears after L2TP auth)."""
