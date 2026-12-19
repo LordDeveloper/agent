@@ -1854,8 +1854,12 @@ class XrayDriver(CoreDriver):
                     rows.extend(part or [])
             else:
                 rows = await self._api_call("list_users", tag)
-        except AgentError:
-            return {}, {}
+        except AgentError as exc:
+            # Unavailability is not proof of absence. Never turn a timed-out
+            # verification into a full inbound rewrite or a successful delete.
+            if exc.status in {400, 404, 422} and _is_missing_user_error(exc) and not _is_inbound_missing_error(exc):
+                return {}, {}
+            raise
         return self._index_user_rows(rows)
 
     def _response_client(
@@ -2044,7 +2048,7 @@ class XrayDriver(CoreDriver):
                 parallel=False,
             )
         except AgentError as exc:
-            if len(rows) == 1 or exc.status == 413:
+            if len(rows) == 1 or exc.status == 413 or exc.status >= 500 or exc.code == "INVALID_CREDENTIALS":
                 return {index: exc.message for index in range(len(rows))}
             raise
         except Exception as exc:  # noqa: BLE001
@@ -2363,7 +2367,7 @@ class XrayDriver(CoreDriver):
                         inbound_settings=inbound.get("settings"),
                     )
                 except AgentError as exc:
-                    if exc.status == 413 or len(rows) == 1:
+                    if exc.status == 413 or exc.status >= 500 or exc.code == "INVALID_CREDENTIALS" or len(rows) == 1:
                         message = exc.message
                         return (
                             0,
@@ -2746,8 +2750,10 @@ class XrayDriver(CoreDriver):
         # A disable that did not actually drop the user must fail so the panel retries.
         try:
             by_email, _by_id = await self._visible_user_index(tag, unique)
-        except Exception:
-            by_email = {}
+        except Exception as exc:
+            message = exc.message if isinstance(exc, AgentError) else str(exc)
+            errors.extend({"email": email, "message": message} for email in removed)
+            return set()
         still = {email for email in removed if email in by_email}
         for email in still:
             errors.append({
@@ -3247,20 +3253,10 @@ class XrayDriver(CoreDriver):
             drop_errors: list[dict[str, str]] = []
             removed_live = await self._remove_live_clients(tag, [email], drop_errors)
             if email not in removed_live:
-                try:
-                    await self.get_client_record(inbound_id, key)
-                except AgentError as exc:
-                    if str(exc.code or "").upper() != "CLIENT_NOT_FOUND":
-                        if drop_errors:
-                            raise AgentError(
-                                drop_errors[0].get("message", "delete failed"),
-                                drop_errors[0].get("message", "delete failed"),
-                                500,
-                            )
-                        raise
-                else:
-                    detail = drop_errors[0]["message"] if drop_errors else "client is still live after delete"
-                    raise AgentError("DELETE_INCOMPLETE", detail, 500)
+                # Preserve panel metadata after an unknown/failed write or read.
+                # A second read cannot make a timed-out verification reliable.
+                detail = drop_errors[0]["message"] if drop_errors else "client is still live after delete"
+                raise AgentError("DELETE_INCOMPLETE", detail, 503)
 
         protocol = self._protocol_of(inbound)
         inbound_settings = inbound.get("settings") if isinstance(inbound.get("settings"), dict) else None

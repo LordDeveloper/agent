@@ -160,3 +160,68 @@ async def test_alias_cleanup_does_not_load_all_quota_or_disabled_documents(tmp_p
         assert await store.get_doc('xray', 'client_quota', 'node') is None
     finally:
         await store.close()
+
+
+async def test_verification_timeout_does_not_rewrite_an_entire_inbound(tmp_path, monkeypatch):
+    fake = FakeXrayHttpClient()
+    store, driver, _ = await _xray(tmp_path, fake)
+    try:
+        writes = []
+        async def unavailable(*_args, **_kwargs):
+            raise AgentError('UPSTREAM_TIMEOUT', 'verification timed out', 503)
+        async def forbidden_repair(*_args, **_kwargs):
+            writes.append('rewrite')
+            raise AssertionError('verification failure triggered a full inbound rewrite')
+        monkeypatch.setattr(fake, 'list_users', unavailable)
+        monkeypatch.setattr(driver, '_commit_clients_to_inbound', forbidden_repair)
+        with pytest.raises(AgentError, match='verification timed out'):
+            await driver._apply_clients_bulk('add', 'inbound-1', [{'id': PROTO, 'email': 'one@x'}],
+                                            [{'id': PROTO, 'email': 'one@x'}],
+                                            protocol='vless', inbound_settings={})
+        assert writes == []
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize('operation', ['add', 'verify'])
+async def test_batch_timeout_never_splits_into_more_writes(tmp_path, monkeypatch, operation):
+    fake = FakeXrayHttpClient()
+    store, driver, _ = await _xray(tmp_path, fake)
+    calls = []
+    original_add = fake.add_users
+    async def add(tag, rows, **kwargs):
+        calls.append(len(rows))
+        if operation == 'add':
+            raise AgentError('UPSTREAM_TIMEOUT', 'write outcome unknown', 503)
+        return original_add(tag, rows, **kwargs)
+    async def unavailable(*_args, **_kwargs):
+        raise AgentError('UPSTREAM_TIMEOUT', 'verification timed out', 503)
+    monkeypatch.setattr(fake, 'add_users', add)
+    if operation == 'verify':
+        monkeypatch.setattr(fake, 'list_users', unavailable)
+    try:
+        clients = [{'id': f'00000000-0000-4000-8000-{i:012d}', 'email': f'timeout-{i}@x'} for i in range(3)]
+        result = await driver.batch_clients(1, clients)
+        assert result['failed'] == 3
+        assert calls == [3]
+    finally:
+        await store.close()
+
+
+async def test_delete_verification_timeout_preserves_metadata_and_does_not_read_again(tmp_path, monkeypatch):
+    fake = FakeXrayHttpClient()
+    store, driver, config = await _xray(tmp_path, fake)
+    try:
+        await driver.add_client(1, {'id': PROTO, 'email': 'one@x'})
+        calls = []
+        async def unavailable(tag, email=None):
+            calls.append(email)
+            raise AgentError('UPSTREAM_TIMEOUT', 'verification timed out', 503)
+        monkeypatch.setattr(fake, 'list_users', unavailable)
+        with pytest.raises(AgentError) as error:
+            await driver.delete_client(1, PROTO)
+        assert error.value.code == 'DELETE_INCOMPLETE'
+        assert calls == ['one@x']
+        assert await store.get_doc('xray', 'client_quota', PROTO) is not None
+    finally:
+        await store.close()

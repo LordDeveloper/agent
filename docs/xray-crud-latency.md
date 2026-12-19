@@ -32,3 +32,47 @@ Eight new regression cases cover delayed global endpoints, targeted batch reads,
 Full-suite comparison against v0.4.309: 711 passed on the fixed checkout versus 703 on the baseline, with the same 37 failing test names, five skipped and one deselected on both revisions. The deselected cancellation test already hangs on the baseline. Existing failing tests were retained unchanged.
 
 Existing `X-RUNTIME` response headers and `xray api still waiting` / `xray api call finished` log lines report the actual upstream endpoint and duration if a native core request remains slow. Do not equate this local reproduction with a measured fix of a specific production server's 30-second latency.
+
+## v0.4.311: stop failure amplification
+
+A timed-out/failed runtime verification is no longer treated as an empty inbound.
+It must not trigger a complete inbound rewrite. Failed server/transport/auth
+responses on batched upserts no longer split into more writes. Delete fails
+explicitly when runtime removal cannot be verified, retains panel metadata, and
+does not perform another client read after that failed verification. These
+changes avoid amplification; they do not make a slow native Xray API fast.
+
+Netinja also needs its panel-side update: route snapshots/replacement and
+Telegram delete notices previously ran in its foreground request, even with a
+fast Agent DELETE. See NetinjaBot's `docs/client-crud-background.md`.
+
+### Measure the Agent directly
+
+This **really deletes** a client. Use a disposable Xray client. Set the origin
+without `/api/v1`; `CLIENT_KEY` can be a protocol UUID or email (URL-encode unusual
+path characters). TLS verification remains enabled.
+
+```bash
+AGENT_URL='https://AGENT_HOST:8443'
+INBOUND_ID='INBOUND_ID'
+CLIENT_KEY='CLIENT_UUID_OR_EMAIL'
+read -rsp 'Agent token: ' AGENT_TOKEN; printf '\n'
+curl --silent --show-error --request DELETE \
+  --connect-timeout 5 --max-time 120 \
+  --header "Authorization: Bearer ${AGENT_TOKEN}" \
+  --dump-header - \
+  --write-out '\nHTTP=%{http_code} FIRST_BYTE=%{time_starttransfer}s TOTAL=%{time_total}s\n' \
+  "${AGENT_URL%/}/api/v1/cores/xray/inbounds/${INBOUND_ID}/clients/${CLIENT_KEY}"
+unset AGENT_TOKEN
+```
+
+`X-RUNTIME` is the Agent's server timing; curl `TOTAL` also includes DNS,
+connection/TLS and network time. A fast direct DELETE and slow Netinja response
+indicate additional panel-side work. Neither local fake-core tests nor this
+command establish an end-to-end production SLA.
+
+Validation: full suite 715 passed, 37 failed, 5 skipped, one pre-existing hanging
+cancellation test deselected; failure IDs match v0.4.310 exactly. New regressions
+cover verification timeout without inbound rewrite, no batch-write fan-out on
+write/read timeout, and no second client read or metadata loss after failed
+delete verification.
