@@ -1,6 +1,6 @@
 """Pin client egress to an additional public IP, outside the peer NAT table.
 
-``inet netinja_src`` / ``pin`` sits at priority -200, before ``peersrc`` and
+``inet netinja_src`` / ``pin`` sits at priority -199, before ``peersrc`` and
 before the host MASQUERADE. The peer-egress script never creates or flushes
 this table, so rebuilding WireGuard NAT cannot put the primary address back.
 """
@@ -131,7 +131,7 @@ def render_script(state: dict[str, Any]) -> str:
         "flush chain inet netinja_egress peersrc",
         f"add table inet {_TABLE}",
         f"add chain inet {_TABLE} {_CHAIN} "
-        "{ type nat hook postrouting priority -200; policy accept; }",
+        "{ type nat hook postrouting priority -199; policy accept; }",
         "flush set inet netinja_egress pinned",
         "flush set inet netinja_egress peer_src",
     ]

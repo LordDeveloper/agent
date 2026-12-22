@@ -6,8 +6,8 @@ import os
 import shutil
 import signal
 import subprocess
-import tempfile
 import sys
+import tempfile
 from collections.abc import Callable
 from typing import Any
 
@@ -27,10 +27,14 @@ def system_subprocess_env(
     bundle = getattr(sys, "_MEIPASS", None)
     if os.name != "posix" or not bundle:
         return env
-    resolved = os.path.realpath(shutil.which(executable) or executable)
-    if os.path.commonpath((os.path.realpath(bundle), resolved)) == os.path.realpath(bundle):
+    bundle_path = os.path.realpath(bundle)
+    search_path = env.get("PATH", os.defpath) if env is not None else None
+    target = executable if os.path.dirname(executable) else (shutil.which(executable, path=search_path) or executable)
+    if os.path.commonpath((bundle_path, os.path.realpath(target))) == bundle_path:
         return env
     child = dict(os.environ if env is None else env)
+    if env is not None and child.get("LD_LIBRARY_PATH") != os.environ.get("LD_LIBRARY_PATH"):
+        return child
     original = child.get("LD_LIBRARY_PATH_ORIG", os.environ.get("LD_LIBRARY_PATH_ORIG"))
     if original is None:
         child.pop("LD_LIBRARY_PATH", None)

@@ -12,7 +12,7 @@ from agent.support.peer_egress import render_apply_script
 from agent.support.public_source_pin import masquerade_rewrites, render_script
 
 
-def test_source_pin_script_is_a_separate_table_at_priority_minus_200():
+def test_source_pin_script_is_a_separate_table_at_priority_minus_199():
     script = render_script(
         {
             "addresses": [{"ip": "8.8.8.8", "mark": 0x51000808}],
@@ -21,7 +21,7 @@ def test_source_pin_script_is_a_separate_table_at_priority_minus_200():
     )
 
     assert "add table inet netinja_src" in script
-    assert "priority -200" in script
+    assert "priority -199" in script
     assert "ip saddr 8.8.8.8 accept" in script
     assert "meta mark 0x51000808 snat ip to 8.8.8.8" in script
     assert "ip saddr 10.7.0.2/32 snat ip to 8.8.8.8" in script

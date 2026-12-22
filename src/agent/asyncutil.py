@@ -47,6 +47,7 @@ def run_sync(value: T | Awaitable[T]) -> T:
     # Run outside the exception handler so application errors have clean tracebacks.
     return asyncio.run(maybe_await(value))
 
+
 async def gather_independent(
     *coros: Coroutine[Any, Any, T] | Awaitable[T],
     return_exceptions: bool = False,

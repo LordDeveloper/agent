@@ -21,6 +21,9 @@ def test_frozen_child_environment_restores_original_or_removes_override(monkeypa
     assert child["LD_LIBRARY_PATH"] == "/opt/system"
     assert child["AGENT_SAMPLE_VAR"] == "preserved"
     assert os.environ["LD_LIBRARY_PATH"] == str(tmp_path)
+    assert process.system_subprocess_env("/usr/bin/apt-get", {"LD_LIBRARY_PATH": "/custom"}) == {
+        "LD_LIBRARY_PATH": "/custom"
+    }
     assert process.system_subprocess_env(str(tmp_path / "bundled-tool")) is None
 
     monkeypatch.delenv("LD_LIBRARY_PATH_ORIG")
