@@ -308,7 +308,7 @@ async def _execute(worker: Worker, interface_id: str, interface_name: str, verb:
     # Stop must finish (or time out) before start. A timed-out stop owns the
     # interface until its process is reaped, so start must not race it.
     stopped = await worker(interface_id, interface_name, "stop")
-    if _is_timeout(stopped):
+    if not _interpret(stopped)[0]:
         return stopped
     started = await worker(interface_id, interface_name, "start")
     if isinstance(started, dict) and started.get("ok", True) and not started.get("timed_out"):

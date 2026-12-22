@@ -112,7 +112,7 @@ def _core_installed(name: str) -> bool:
     if name == "wireguard":
         return which("wg") is not None
     if name == "amnezia":
-        return which("awg") is not None
+        return which("awg") is not None and which("awg-quick") is not None
     if name == "l2tp":
         return which("xl2tpd") is not None and (
             which("ipsec") is not None or Path("/usr/sbin/ipsec").is_file()
@@ -451,7 +451,16 @@ def _print_core_lifecycle(label: str, verb: str, result: object) -> None:
             DIM,
         ))
         return
-    _print(paint(f"  {label} {verb}.", GREEN))
+    status = result.get("status") if isinstance(result, dict) else None
+    if status == "no_interfaces":
+        _print(paint(f"  {label}: no interfaces are configured; nothing was {verb}.", YELLOW))
+    elif status == "no_op":
+        _print(paint(f"  {label}: interfaces are already in the requested state.", YELLOW))
+    elif isinstance(result, dict) and result.get("ok") is False:
+        message = "partially completed" if status == "partial_failure" else "failed"
+        _print(paint(f"  {label} operation {message}.", RED))
+    else:
+        _print(paint(f"  {label} {verb}.", GREEN))
     if isinstance(result, dict) and result:
         for key, value in result.items():
             if key in {"enabled", "restarted"}:
@@ -460,45 +469,52 @@ def _print_core_lifecycle(label: str, verb: str, result: object) -> None:
 
 
 def _show_core_start(name: str) -> None:
-    from agent.runtime import open_runtime
-
-    label = _core_label(name)
-    runtime = open_runtime()
-    try:
-        driver = runtime.registry.get(name, require_enabled=False)
-        if name not in set(runtime.settings.cores()):
-            _print(paint(
-                f"  Warning: {label} is not in ENABLED_CORES — API routes stay off until you add it.",
-                YELLOW,
-            ))
-        if not driver.installed():
-            _print(paint(f"  {label} is not installed. Use Install first.", YELLOW))
-            return
-        result = run_sync(driver.enable())
-        _print_core_lifecycle(label, "started", result)
-    finally:
-        run_sync(runtime.close())
+    _show_core_lifecycle(name, restart=False)
 
 
 def _show_core_restart(name: str) -> None:
+    _show_core_lifecycle(name, restart=True)
+
+
+def _show_core_lifecycle(name: str, *, restart: bool) -> None:
+    from agent.config import default_env_paths, load_settings
+    from agent.ops import set_env_value
     from agent.runtime import open_runtime
 
     label = _core_label(name)
     runtime = open_runtime()
+    restart_agent = False
     try:
         driver = runtime.registry.get(name, require_enabled=False)
-        if name not in set(runtime.settings.cores()):
-            _print(paint(
-                f"  Warning: {label} is not in ENABLED_CORES — API routes stay off until you add it.",
-                YELLOW,
-            ))
         if not driver.installed():
             _print(paint(f"  {label} is not installed. Use Install first.", YELLOW))
             return
-        result = run_sync(driver.restart())
-        _print_core_lifecycle(label, "restarted", result)
+        cores = runtime.settings.cores()
+        if name not in cores:
+            if name == "amnezia":
+                if restart:
+                    _print(paint(f"  {label} is disabled. Use Start to enable it.", YELLOW))
+                    return
+                paths = default_env_paths()
+                env_path = next((path for path in paths if path.is_file()), paths[0])
+                set_env_value(env_path, "ENABLED_CORES", ",".join([*cores, name]))
+                if name not in load_settings(env_path).cores():
+                    _print(paint(f"  {label} is saved in {env_path}, but ENABLED_CORES is overridden by the process environment.", RED))
+                    return
+                restart_agent = run_sync(service_is_active())
+                _print(paint(f"  {label} enabled in {env_path}.", GREEN))
+            else:
+                _print(paint(f"  Warning: {label} is not in ENABLED_CORES — API routes stay off until you add it.", YELLOW))
+        result = run_sync(driver.restart() if restart else driver.enable())
+        _print_core_lifecycle(label, "restarted" if restart else "started", result)
     finally:
         run_sync(runtime.close())
+
+    if restart_agent:
+        result = run_sync(service_action("restart"))
+        if not result.get("ok") or not result.get("worker_ok"):
+            detail = result.get("stderr") or result.get("worker_stderr") or "unknown error"
+            _print(paint(f"  Agent service reload failed: {detail}", RED))
 
 
 def _openvpn_reset_action() -> None:

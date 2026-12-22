@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 from pathlib import Path
 
+from agent.support.process import system_subprocess_env
 from agent import __version__
 from agent.errors import AgentError
 from agent.asyncutil import run_sync
@@ -69,6 +70,7 @@ def detect_libc() -> str:
     try:
         proc = subprocess.run(
             ["ldd", "--version"],
+            env=system_subprocess_env("ldd"),
             check=False,
             capture_output=True,
             text=True,

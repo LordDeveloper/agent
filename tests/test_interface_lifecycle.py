@@ -342,3 +342,44 @@ def os_kill_if_alive(pid: int) -> None:
             raise OSError(f"pid {pid} is not running")
         return
     os.kill(pid, 0)
+
+
+async def test_restart_does_not_start_after_failed_stop():
+    calls = []
+
+    async def worker(_, __, action):
+        calls.append(action)
+        return {"ok": False, "error": "stop failed"}
+
+    result = await run_interface_operations(_names(1), "restart", worker, locks=InterfaceLockRegistry())
+    assert calls == ["stop"]
+    assert result["ok"] is False
+    assert result["errors"][0]["error"] == "stop failed"
+
+
+async def test_amnezia_distinguishes_installation_empty_noop_and_egress_failure(monkeypatch, store):
+    from unittest.mock import AsyncMock
+
+    from agent.drivers.amnezia import AmneziaDriver
+
+    driver = AmneziaDriver(AgentSettings(), AuditLog(store), store)
+    monkeypatch.setattr(driver, "installed", lambda: False)
+    assert (await driver.enable())["status"] == "not_installed"
+    assert not await driver.running()
+
+    monkeypatch.setattr(driver, "installed", lambda: True)
+    monkeypatch.setattr(driver, "list_interfaces", AsyncMock(return_value=[]))
+    assert (await driver.enable())["status"] == "no_interfaces"
+    assert not (await driver.restart())["restarted"]
+    assert not await driver.running()
+
+    driver.list_interfaces.return_value = [{"id": "1", "name": "awg0"}]
+    monkeypatch.setattr(driver, "_interface_is_up", AsyncMock(return_value=True))
+    monkeypatch.setattr(driver, "_repair_kernel_peers", AsyncMock())
+    monkeypatch.setattr(driver, "_apply_peer_egress", AsyncMock(return_value={"ok": True}))
+    assert await driver.running()
+    assert (await driver.enable())["status"] == "no_op"
+    driver._apply_peer_egress.return_value = {"ok": False, "pin_error": "nft failed"}
+    result = await driver.enable()
+    assert result["status"] == "partial_failure"
+    assert result["errors"] == [{"error": "nft failed"}]

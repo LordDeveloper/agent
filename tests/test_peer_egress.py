@@ -18,6 +18,11 @@ from agent.support.peer_egress import (
 )
 
 
+@pytest.fixture(autouse=True)
+def source_pin_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETINJA_PUBLIC_SOURCE_PIN", str(tmp_path / "source-pin.json"))
+
+
 class _Result(SimpleNamespace):
     def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = ""):
         super().__init__(returncode=returncode, stdout=stdout, stderr=stderr)

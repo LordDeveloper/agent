@@ -20,7 +20,7 @@ def test_source_pin_script_is_a_separate_table_at_priority_minus_200():
         }
     )
 
-    assert "nft add table inet netinja_src" in script
+    assert "add table inet netinja_src" in script
     assert "priority -200" in script
     assert "ip saddr 8.8.8.8 accept" in script
     assert "meta mark 0x51000808 snat ip to 8.8.8.8" in script
@@ -29,7 +29,7 @@ def test_source_pin_script_is_a_separate_table_at_priority_minus_200():
     assert "add element inet netinja_egress pinned { 8.8.8.8 }" in script
     assert "flush set inet netinja_egress peer_src" in script
     assert "add element inet netinja_egress peer_src { 10.7.0.2 }" in script
-    assert "flush chain inet netinja_egress" not in script
+    assert "flush chain inet netinja_egress postrouting" not in script
     assert (
         "insert rule inet netinja_egress postrouting "
         "ip saddr 10.7.0.2/32 snat ip to 8.8.8.8 "
@@ -306,3 +306,77 @@ async def test_concurrent_address_syncs_preserve_both_addresses_and_peers(pin_ru
     saved = public_source_pin.load_state()
     assert {row["ip"] for row in saved["addresses"]} == {"8.8.8.8", "9.9.9.9", "1.1.1.1"}
     assert saved["peers"] == _two_peers()["peers"]
+
+
+@pytest.mark.asyncio
+async def test_pin_failure_reports_redacted_process_output(pin_runtime):
+    async def fail(args, **kwargs):
+        return SimpleNamespace(returncode=4, stdout="token: test-secret", stderr="nft: bad rule for 8.8.8.8")
+
+    with pytest.raises(AgentError) as error:
+        await public_source_pin.apply_state(_two_peers(), runner=fail)
+    detail = str(error.value)
+    assert "exit=4" in detail and "nft: bad rule for [ip]" in detail
+    assert "test-secret" not in detail and "8.8.8.8" not in detail
+
+
+@pytest.mark.asyncio
+async def test_persistence_failure_reapplies_the_previous_pin_state(pin_runtime, monkeypatch):
+    _, run = pin_runtime
+    previous = _two_peers()
+    await public_source_pin.apply_state(previous, runner=run)
+    current = {"addresses": previous["addresses"], "peers": previous["peers"][:1]}
+    scripts = []
+    atomic_write = public_source_pin.aiofs.atomic_write
+
+    async def fail_state_write(path, *args, **kwargs):
+        if path == public_source_pin.state_path():
+            raise OSError("disk full")
+        await atomic_write(path, *args, **kwargs)
+
+    async def observe(args, **kwargs):
+        if args == ["sh", "-s"]:
+            scripts.append(kwargs["input_text"])
+        return await run(args, **kwargs)
+
+    monkeypatch.setattr(public_source_pin.aiofs, "atomic_write", fail_state_write)
+    with pytest.raises(OSError, match="disk full"):
+        await public_source_pin.apply_state(current, runner=observe)
+    assert scripts == [render_script(current), render_script(previous)]
+    assert public_source_pin.load_state() == previous
+    assert public_source_pin.script_path().read_text() == render_script(previous)
+
+
+@pytest.mark.asyncio
+async def test_linux_nft_pin_batch_is_idempotent_and_preserves_other_nat(tmp_path, monkeypatch):
+    import os
+    from agent.support.process import run
+
+    if os.environ.get("AGENT_TEST_NETFILTER") != "1":
+        pytest.skip("requires a dedicated Linux network namespace")
+
+    monkeypatch.setenv("NETINJA_PUBLIC_SOURCE_PIN", str(tmp_path / "source-pin.json"))
+    setup = """add table inet netinja_egress
+add chain inet netinja_egress postrouting { type nat hook postrouting priority srcnat; policy accept; }
+add rule inet netinja_egress postrouting oifname "eth0" ip saddr 10.44.0.0/24 masquerade comment "keep-match"
+"""
+    await run(["nft", "-f", "-"], input_text=setup, check=True)
+    try:
+        for _ in range(2):
+            await public_source_pin.apply_state(_two_peers(), install_unit=False, force=True)
+        command = ["nft", "list", "chain", "inet", "netinja_egress", "postrouting"]
+        listing = (await run(command, check=True)).stdout
+        assert listing.count("netinja-wgsnat-10.7.0.2") == 1
+        assert listing.count("keep-match") == 1
+        assert "ip saddr 10.44.0.0/24" in listing
+
+        invalid = render_script(_two_peers()).replace(
+            "flush chain inet netinja_src pin",
+            "flush chain inet netinja_src pin\nadd rule inet netinja_src missing accept",
+        )
+        with pytest.raises(AgentError):
+            await public_source_pin._run_pin_command(run, ["sh", "-s"], input_text=invalid)
+        assert (await run(command, check=True)).stdout == listing
+    finally:
+        await run(["nft", "delete", "table", "inet", "netinja_src"], check=False)
+        await run(["nft", "delete", "table", "inet", "netinja_egress"], check=False)

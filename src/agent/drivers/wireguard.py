@@ -1522,7 +1522,7 @@ class WireGuardDriver(CoreDriver):
     async def restart(self) -> dict[str, Any]:
         report = await self._run_interface_lifecycle("restart")
         payload = self._lifecycle_payload(report, enabled=bool(report.get("ok")))
-        payload["restarted"] = bool(report.get("ok"))
+        payload["restarted"] = bool(report.get("ok") and report.get("count"))
         return payload
 
     async def _run_interface_lifecycle(self, operation: str) -> dict[str, Any]:
@@ -1532,13 +1532,18 @@ class WireGuardDriver(CoreDriver):
         each parallel ``wg-quick`` call races nftables and lets one slow
         interface rewrite routes the others still own.
         """
-        owned = filter_visible(list(await self.list_interfaces()), self.key)
+        if self.key == "amnezia" and not self.installed():
+            return {"ok": False, "status": "not_installed", "action": operation, "errors": [{"error": "AmneziaWG tools not installed"}]}
         all_ifaces = list(await self.list_interfaces())
+        owned = filter_visible(all_ifaces, self.key)
         by_id = {str(iface.get("id")): iface for iface in owned}
         limit, timeout = lifecycle_limits(self.settings)
 
         async def worker(interface_id: str, _interface_name: str, op: str) -> dict[str, Any]:
             iface = by_id[interface_id]
+            if self.key == "amnezia" and operation != "restart":
+                if await self._interface_is_up(_interface_name) == (op == "start"):
+                    return {"ok": True, "changed": False}
             if op == "stop":
                 return await self._bring_down(iface, sync_egress=False, hold_lock=False)
             return await self._bring_up(iface, sync_egress=False, hold_lock=False)
@@ -1552,7 +1557,16 @@ class WireGuardDriver(CoreDriver):
             timeout=timeout,
             logger=log,
         )
-        await self._reconcile_after_lifecycle(all_ifaces, list(report.get("results") or []), operation)
+        if self.key == "amnezia" and not owned:
+            return {**report, "status": "no_interfaces"}
+        try:
+            await self._reconcile_after_lifecycle(all_ifaces, list(report.get("results") or []), operation)
+        except Exception as exc:
+            report["ok"] = False
+            report["errors"] = [*report.get("errors", []), {"error": str(exc)}]
+        results = report.get("results") or []
+        if results and report.get("ok") and all(row.get("changed") is False for row in results):
+            report["status"] = "no_op"
         return report
 
     async def _reconcile_after_lifecycle(
@@ -1564,7 +1578,7 @@ class WireGuardDriver(CoreDriver):
         if operation == "stop":
             stopped = {str(row.get("interface_id")) for row in results if row.get("ok")}
             remaining = [row for row in ifaces if str(row.get("id")) not in stopped]
-            await self._sync_peer_egress(remaining)
+            await self._lifecycle_egress(remaining)
             return
         for iface in ifaces:
             name = str(iface.get("name") or "")
@@ -1573,13 +1587,24 @@ class WireGuardDriver(CoreDriver):
             try:
                 await self._repair_kernel_peers(iface)
             except Exception:
+                if self.key == "amnezia":
+                    raise
                 log.exception(
                     "wireguard peer recovery failed core=%s interface=%s operation_id=%s",
                     self.key,
                     name,
                     RuntimeTrace.request_id() or "-",
                 )
-        await self._sync_peer_egress()
+        await self._lifecycle_egress()
+
+    async def _lifecycle_egress(self, interfaces: list[dict[str, Any]] | None = None) -> None:
+        if self.key != "amnezia":
+            await self._sync_peer_egress(interfaces)
+            return
+        report = await self._apply_peer_egress(interfaces)
+        if not report.get("ok"):
+            raise AgentError("EXEC_ERROR", report.get("pin_error") or report.get("reason") or "Peer egress reconciliation failed", 500)
+        await self._sync_bandwidth()
 
     def _lifecycle_payload(self, report: dict[str, Any], *, enabled: bool) -> dict[str, Any]:
         results = [row for row in (report.get("results") or []) if isinstance(row, dict)]
@@ -1591,6 +1616,10 @@ class WireGuardDriver(CoreDriver):
             "action": report.get("action"),
             "errors": list(report.get("errors") or []),
             "count": int(report.get("count") or 0),
+            "status": report.get("status") or (
+                "success" if report.get("ok") else
+                "partial_failure" if (report.get("summary") or {}).get("successful") else "failed"
+            ),
             "failed_count": int(report.get("failed_count") or 0),
         }
 
@@ -2860,12 +2889,12 @@ class WireGuardDriver(CoreDriver):
 
     def _cli_bin(self) -> str | None:
         if self.key == "amnezia":
-            return shutil.which("awg") or shutil.which("wg")
+            return shutil.which("awg")
         return shutil.which("wg")
 
     def _quick_bin(self) -> str | None:
         if self.key == "amnezia":
-            return shutil.which("awg-quick") or shutil.which("wg-quick")
+            return shutil.which("awg-quick")
         return shutil.which("wg-quick")
 
     def _conf_file(self, name: str) -> Path:

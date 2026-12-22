@@ -11,6 +11,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+from agent.support.process import system_subprocess_env
 from agent.errors import AgentError
 from agent.support.openvpn_config import instance_name_for_server
 
@@ -297,6 +298,7 @@ def _restart_instances(instances: list[str]) -> list[str]:
         try:
             proc = subprocess.run(
                 ["systemctl", "restart", unit],
+                env=system_subprocess_env("systemctl"),
                 check=False,
                 capture_output=True,
                 text=True,

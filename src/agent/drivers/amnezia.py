@@ -2,6 +2,8 @@ import re
 from copy import deepcopy
 from typing import Any
 
+from agent.asyncutil import gather_independent
+
 from agent.audit import AuditLog
 from agent.config import AgentSettings
 from agent.db import Store
@@ -20,6 +22,16 @@ class AmneziaDriver(WireGuardDriver):
 
     def __init__(self, settings: AgentSettings, audit: AuditLog, store: Store):
         super().__init__(settings, audit, store)
+
+    def installed(self) -> bool:
+        return bool(self._cli_bin() and self._quick_bin())
+
+    async def running(self) -> bool:
+        if not self.installed():
+            return False
+        return any(await gather_independent(
+            *(self._interface_is_up(row["name"]) for row in await self.list_interfaces() if row.get("name"))
+        ))
 
     def capabilities(self) -> list[str]:
         return super().capabilities() + ["amnezia_obfuscation"]

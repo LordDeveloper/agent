@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -17,6 +18,25 @@ from agent.runtime import RuntimeTrace, command_span_name
 
 def which(cmd: str) -> str | None:
     return shutil.which(cmd)
+
+
+def system_subprocess_env(
+    executable: str, env: dict[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Undo the frozen loader override for system tools and their descendants."""
+    bundle = getattr(sys, "_MEIPASS", None)
+    if os.name != "posix" or not bundle:
+        return env
+    resolved = os.path.realpath(shutil.which(executable) or executable)
+    if os.path.commonpath((os.path.realpath(bundle), resolved)) == os.path.realpath(bundle):
+        return env
+    child = dict(os.environ if env is None else env)
+    original = child.get("LD_LIBRARY_PATH_ORIG", os.environ.get("LD_LIBRARY_PATH_ORIG"))
+    if original is None:
+        child.pop("LD_LIBRARY_PATH", None)
+    else:
+        child["LD_LIBRARY_PATH"] = original
+    return child
 
 
 async def _stop_process(proc: asyncio.subprocess.Process, *, kill_group: bool = False) -> None:
@@ -115,7 +135,7 @@ async def run(
                 stdin=asyncio.subprocess.PIPE if input_text is not None else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=env,
+                env=system_subprocess_env(args[0], env),
             )
         except FileNotFoundError:
             raise
@@ -178,7 +198,7 @@ async def run_exit(
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=stdout_file,
                     stderr=stderr_file,
-                    env=env,
+                    env=system_subprocess_env(args[0], env),
                     # Own session so a timeout can kill wg-quick and the tunnel
                     # process it has not detached yet. Windows has no killpg.
                     start_new_session=os.name != "nt",

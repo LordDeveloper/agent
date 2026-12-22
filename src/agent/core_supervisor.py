@@ -72,7 +72,9 @@ async def bootstrap_enabled_cores(
                 await maybe_await(driver.enable())
             else:
                 logger.info("supervisor enabling interfaces core=%s", key)
-                await maybe_await(driver.enable())
+                report = await maybe_await(driver.enable())
+                if isinstance(report, dict) and report.get("ok") is False:
+                    logger.error("supervisor interface startup failed core=%s errors=%s", key, report.get("errors"))
         except Exception as exc:
             logger.warning("supervisor core=%s bootstrap failed: %s", key, exc)
 

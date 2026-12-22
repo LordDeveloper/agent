@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent.support.process import system_subprocess_env
 from agent.config import AgentSettings, load_settings
 from agent.logutil import get_logger
 
@@ -219,6 +220,7 @@ class ProxyProtocolForwarderManager:
             self._proc = subprocess.Popen(
                 cmd,
                 start_new_session=True,
+                env=system_subprocess_env(str(binary)),
             )
         except OSError as exc:
             log.warning("pp-forward start failed: %s", exc)

@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agent.db import Store
+from agent.errors import AgentError
 from agent.logutil import get_logger
 from agent.support import record_is_enabled
 from agent.support import aiofs
@@ -532,7 +533,6 @@ async def pin_public_egress(ip: str, mark: int = 0, *, runner: Runner | None = N
 
 
 _PIN_GENERATION = 2
-_PIN_CHAIN = "peersrc"
 
 
 def _pin_rows(rules: list[dict[str, str | int]]) -> list[dict[str, str]]:
@@ -591,64 +591,29 @@ def nft_has_peer_snat(listing: str, cidr: str, address: str) -> bool:
 
 async def _install_peer_source_pins(rows: list[dict[str, str]], *, runner: Runner) -> None:
     if shutil.which("nft"):
-        await _nft(runner, ["add", "table", "inet", "netinja_egress"])
-        await _nft(
-            runner,
-            [
-                "add", "chain", "inet", "netinja_egress", _PIN_CHAIN,
-                "{ type nat hook postrouting priority -10; policy accept; }",
-            ],
-        )
-        try:
-            listed = await execute(
-                runner,
-                ["nft", "list", "chain", "inet", "netinja_egress", _PIN_CHAIN],
-                check=False,
-                timeout=10,
-            )
-            text = str(getattr(listed, "stdout", "") or "")
-        except Exception:
-            text = ""
-        if len(re.findall(r"\bsnat (?:ip )?to ", text)) == len(rows) and all(
-            nft_has_peer_snat(text, row["cidr"], row["snat"]) for row in rows
-        ):
-            return
-        await _nft(runner, ["flush", "chain", "inet", "netinja_egress", _PIN_CHAIN])
+        # The nft state is owned by the atomic public-source pin batch.
+        return
+    if not rows:
+        return
+    if not shutil.which("iptables"):
+        raise AgentError("EXEC_ERROR", "Neither nft nor iptables is available for peer source pins", 500)
+
+    from agent.support.public_source_pin import _run_pin_command
+
+    installed: list[list[str]] = []
+    try:
         for row in rows:
-            host = str(row.get("addr") or row["cidr"].split("/", 1)[0])
-            await _nft(
-                runner,
-                [
-                    "add", "rule", "inet", "netinja_egress", _PIN_CHAIN,
-                    "ip", "saddr", row["cidr"],
-                    "snat", "ip", "to", row["snat"],
-                    "comment", f"netinja-peer-{host}",
-                ],
-            )
-        return
-    binary = "iptables" if shutil.which("iptables") else ""
-    if not binary:
-        return
-    for row in rows:
-        comment = f"netinja-peer-{row.get('addr') or row['cidr'].split('/', 1)[0]}"
-        if await _iptables(
-            runner,
-            [
-                "-t", "nat", "-C", "POSTROUTING", "-s", row["cidr"],
-                "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", row["snat"],
-            ],
-            quiet=True,
-            binary=binary,
-        ):
-            continue
-        await _iptables(
-            runner,
-            [
-                "-t", "nat", "-I", "POSTROUTING", "1", "-s", row["cidr"],
-                "-m", "comment", "--comment", comment, "-j", "SNAT", "--to-source", row["snat"],
-            ],
-            binary=binary,
-        )
+            comment = f"netinja-peer-{row.get('addr') or row['cidr'].split('/', 1)[0]}"
+            rule = ["-s", row["cidr"], "-m", "comment", "--comment", comment,
+                    "-j", "SNAT", "--to-source", row["snat"]]
+            if await _iptables(runner, ["-t", "nat", "-C", "POSTROUTING", *rule], quiet=True):
+                continue
+            await _run_pin_command(runner, ["iptables", "-t", "nat", "-I", "POSTROUTING", "1", *rule])
+            installed.append(rule)
+    except (Exception, asyncio.CancelledError):
+        for rule in reversed(installed):
+            await _run_pin_command(runner, ["iptables", "-t", "nat", "-D", "POSTROUTING", *rule])
+        raise
 
 
 def _with_snat(row: dict[str, str | int], snat: str) -> dict[str, str | int]:
@@ -1477,10 +1442,7 @@ async def apply_l2tp_user_egress(
             drop_addrs=set(drop) | {str(row["addr"]) for row in applied},
             retain_addrs=set(deferred),
         )
-    try:
-        await ensure_peer_source_pins(store, runner=runner)
-    except Exception:
-        log.exception("peer source pin failed")
+    await ensure_peer_source_pins(store, runner=runner)
     return {
         "ok": True,
         "applied": len(applied),
@@ -2089,17 +2051,20 @@ async def reconcile_core_egress(
         cache.counts["route_replace"],
         cache.counts["sysctl_write"],
     )
+    pin_error = None
     try:
         await ensure_peer_source_pins(store, runner=runner, force=force)
-    except Exception:
-        log.exception("peer source pin failed")
+    except Exception as exc:
+        pin_error = str(exc)
+        log.error("peer source pin failed: %s", pin_error)
     try:
         await reapply_saved_binds(runner=runner)
     except Exception:
         log.exception("xray exit bind reapply failed")
     # Drop sticky NAT only after the replacement or removal is in the kernel.
-    for addr in dict.fromkeys(switched):
-        await _flush_conntrack(runner, addr)
+    if pin_error is None:
+        for addr in dict.fromkeys(switched):
+            await _flush_conntrack(runner, addr)
 
     persist = await persist_peer_egress(store, data_dir=data_dir, runner=runner, force_start=force)
     route_ok = True
@@ -2109,7 +2074,8 @@ async def reconcile_core_egress(
         route_report = await repair_tunnel_routes(interfaces, runner=runner)
         route_ok = bool(route_report.get("ok", True))
     return {
-        "ok": conflicts_ok and route_ok,
+        "ok": conflicts_ok and route_ok and pin_error is None,
+        "pin_error": pin_error,
         "skipped": False,
         "rules": len(applied),
         "desired": len(desired),

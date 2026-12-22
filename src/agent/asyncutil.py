@@ -35,17 +35,17 @@ def run_sync(value: T | Awaitable[T]) -> T:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(value)
+        pass
+    else:
+        if inspect.iscoroutine(value):
+            value.close()
+        raise RuntimeError(
+            "run_sync() was called on the running event loop. Await the coroutine instead; "
+            "blocking here stalls every in-flight request."
+        )
 
-    # Close the coroutine so it does not leak a "never awaited" warning.
-    close = getattr(value, "close", None)
-    if callable(close):
-        close()
-    raise RuntimeError(
-        "run_sync() was called on the running event loop. Await the coroutine instead; "
-        "blocking here stalls every in-flight request."
-    )
-
+    # Run outside the exception handler so application errors have clean tracebacks.
+    return asyncio.run(maybe_await(value))
 
 async def gather_independent(
     *coros: Coroutine[Any, Any, T] | Awaitable[T],

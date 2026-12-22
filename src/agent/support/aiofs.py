@@ -94,3 +94,11 @@ async def chmod(path: str | Path, mode: int) -> None:
         await chmod_fn(path, mode)
         return
     os.chmod(path, mode)
+
+
+async def remove(path: str | Path, *, missing_ok: bool = False) -> None:
+    try:
+        await aiofiles.os.remove(path)
+    except FileNotFoundError:
+        if not missing_ok:
+            raise
