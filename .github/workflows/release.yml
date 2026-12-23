@@ -46,6 +46,9 @@ jobs:
         run: |
           .venv/bin/python -m compileall -q src
           .venv/bin/python -m pytest tests/test_bbr.py tests/test_optimization.py tests/test_cli_menu.py tests/test_system_subprocess.py tests/test_public_source_pin.py tests/test_interface_lifecycle.py -q
+      - name: Client CRUD regression checks
+        run: |
+          .venv/bin/python -m pytest tests/test_background_client_routing.py tests/test_client_persistence.py tests/test_wg_phase1_commands.py tests/test_wg_phase2.py tests/test_openvpn_driver.py::test_openvpn_batch_users_commits_runtime_once -q
       - name: Linux firewall integration
         run: sudo env AGENT_TEST_NETFILTER=1 unshare --net .venv/bin/python -m pytest tests/test_optimization.py tests/test_public_source_pin.py -q
 

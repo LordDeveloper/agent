@@ -2175,8 +2175,7 @@ class XrayDriver(CoreDriver):
             if isinstance(raw, dict) and 'routing' in raw:
                 validate_client_routing(raw['routing'])
 
-        inbound = await self._inbound_shell(inbound_id)
-        inbound = await self._ensure_shadowsocks_method(inbound)
+        inbound = await self._inbound_shell(inbound_id, include_clients=False)
         tag = str(inbound["tag"])
         protocol = self._protocol_of(inbound)
         # Protocol change keeps the email and adds a new uuid on another inbound.
@@ -2702,6 +2701,8 @@ class XrayDriver(CoreDriver):
         tag: str,
         emails: list[str],
         errors: list[dict[str, str]],
+        *,
+        verify: bool = True,
     ) -> set[str]:
         """Drop credentials from the running inbound. Missing users are already cut."""
         unique: list[str] = []
@@ -2735,7 +2736,7 @@ class XrayDriver(CoreDriver):
                 errors.append({"email": email, "message": f"{type(exc).__name__}: {exc}"})
             return removed
 
-        return await self._verify_removed_clients(tag, removed, unique, errors)
+        return await self._verify_removed_clients(tag, removed, unique, errors) if verify else removed
 
     async def _remove_live_clients_individually(self, tag, unique, errors) -> set[str]:
         removed: set[str] = set()
@@ -2895,8 +2896,8 @@ class XrayDriver(CoreDriver):
         if not wanted:
             return
         doc_ids = await self.store.find_client_document_ids(self.key, _DISABLED_KIND, list(wanted), password_alias=True)
-        for doc_id in doc_ids:
-            await self.store.delete_doc(self.key, _DISABLED_KIND, doc_id)
+        if doc_ids:
+            await self.store.write_docs(self.key, _DISABLED_KIND, [], list(doc_ids))
 
     async def present_inbounds(self, inbounds: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Show quota-disabled clients that were removed from live Xray."""
@@ -3275,24 +3276,35 @@ class XrayDriver(CoreDriver):
                 email = await self._client_email_from_users(tag, key)
                 if not email or email == key:
                     raise AgentError("CLIENT_NOT_FOUND", f"Client [{key}] not found", 404) from exc
+        drop_errors: list[dict[str, str]] = []
         if not removed:
-            drop_errors: list[dict[str, str]] = []
-            removed_live = await self._remove_live_clients(tag, [email], drop_errors)
+            removed_live = await self._remove_live_clients(tag, [email], drop_errors, verify=False)
             if email not in removed_live:
-                # Preserve panel metadata after an unknown/failed write or read.
-                # A second read cannot make a timed-out verification reliable.
                 detail = drop_errors[0]["message"] if drop_errors else "client is still live after delete"
                 raise AgentError("DELETE_INCOMPLETE", detail, 503)
 
         protocol = self._protocol_of(inbound)
-        inbound_settings = inbound.get("settings") if isinstance(inbound.get("settings"), dict) else None
-        await self._confirm_persisted_or_repair(
-            tag,
-            [],
-            [email],
-            protocol=protocol,
-            inbound_settings=inbound_settings,
-        )
+        settings = inbound.get("settings") if isinstance(inbound.get("settings"), dict) else None
+        if removed:
+            await self._confirm_persisted_or_repair(tag, [], [email], protocol=protocol, inbound_settings=settings)
+        else:
+            live, persisted = await gather_independent(
+                self._verify_removed_clients(tag, {email}, [email], drop_errors),
+                self._confirm_httpapi_persisted(tag, [], [email], log_failure=False),
+                return_exceptions=True,
+            )
+            if live != {email}:
+                detail = drop_errors[0]["message"] if drop_errors else "client is still live after delete"
+                raise AgentError("DELETE_INCOMPLETE", detail, 503)
+            if isinstance(persisted, AgentError):
+                await self._commit_clients_to_inbound(
+                    tag, [], protocol=protocol,
+                    inbound_settings=settings,
+                    drop_emails=[email],
+                )
+                await self._confirm_httpapi_persisted(tag, [], [email])
+            elif isinstance(persisted, BaseException):
+                raise persisted
         from agent.support.client_routing import remove_clients
         deleted_ids = await self._forget_client_keys([key, email], ("delete", f"xray/inbound/{inbound_id}/clients/{key}", email))
         await remove_clients(self, tag, [*deleted_ids, key, email], email=email, routing=routing)

@@ -181,7 +181,7 @@ def test_openvpn_crud_users(tmp_path: Path, monkeypatch):
 
 def test_openvpn_batch_users_commits_runtime_once(tmp_path: Path):
     drv = _driver(tmp_path)
-    calls = {"auth": 0, "egress": 0}
+    calls = {"auth": 0, "egress": 0, "server_writes": 0}
 
     async def _count_auth(_server):
         calls["auth"] += 1
@@ -189,6 +189,14 @@ def test_openvpn_batch_users_commits_runtime_once(tmp_path: Path):
     async def _count_egress(drop_keys=None):
         calls["egress"] += 1
 
+    put_doc = drv.store.put_doc
+
+    async def count_writes(core, kind, key, data):
+        if kind == "server":
+            calls["server_writes"] += 1
+        await put_doc(core, kind, key, data)
+
+    drv.store.put_doc = count_writes
     drv._apply_server_auth_files = _count_auth  # type: ignore[method-assign]
     drv._sync_peer_egress = _count_egress  # type: ignore[method-assign]
 
@@ -207,6 +215,7 @@ def test_openvpn_batch_users_commits_runtime_once(tmp_path: Path):
     assert len(result["users"]) == 6
     assert calls["auth"] == before["auth"] + 1
     assert calls["egress"] == before["egress"] + 1
+    assert calls["server_writes"] == before["server_writes"] + 1
 
 
 def test_openvpn_servers_as_interfaces_for_egress():

@@ -718,3 +718,24 @@ async def test_repair_fixes_missing_rule_and_wrong_route(tmp_path, monkeypatch):
     assert ["systemctl", "start", "agent-peer-egress.service"] in commands
     assert result["persist"]["unit"]["started"] is True
     await store.close()
+
+@pytest.mark.asyncio
+async def test_upserting_existing_peer_does_not_reacquire_interface_lock(tmp_path):
+    store, driver = _driver(tmp_path)
+    await store.open()
+    try:
+        iface = _iface()
+        iface["peers"] = [{"id": "peer-1", "email": "peer@example.test", "address": "10.80.0.2/32"}]
+        await store.put_doc("wireguard", "interface", str(iface["id"]), iface)
+
+        async def edit(_interface_id, _peer_id, _payload, *, hold_lock=True):
+            if hold_lock:
+                async with driver._iface_locks.lock(driver._iface_lock_key(iface)):
+                    return {"id": "peer-1"}
+            return {"id": "peer-1"}
+
+        driver.update_peer = edit
+        result = await asyncio.wait_for(driver.add_peer(iface["id"], {"id": "peer-1"}), timeout=1)
+        assert result["id"] == "peer-1"
+    finally:
+        await store.close()

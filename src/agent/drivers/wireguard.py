@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import asyncio
 import ipaddress
 import shutil
@@ -1968,7 +1969,7 @@ class WireGuardDriver(CoreDriver):
         # Key rotation is delete + create (panel "change connection link").
         for existing in iface.get("peers", []):
             if str(existing.get("id")) == str(peer["id"]):
-                return await self.update_peer(interface_id, str(existing.get("id") or peer["id"]), payload)
+                return await self.update_peer(interface_id, str(existing.get("id") or peer["id"]), payload, hold_lock=False)
 
         used_ips = {str(p.get("address") or "") for p in iface.get("peers", []) if p.get("address")}
         _assign_peer_address_with_expand(iface, peer, used_ips)
@@ -1987,10 +1988,6 @@ class WireGuardDriver(CoreDriver):
         # persistent_keepalive is opt-in via interface/format settings — never invent defaults.
         if _peer_keepalive_seconds(peer) is None:
             _strip_peer_keepalive_fields(peer)
-
-        if not record_is_enabled(peer):
-            # Keep record disabled without applying to live interface.
-            pass
 
         iface.setdefault("peers", []).append(peer)
         await self.update_interface(interface_id, iface, hold_lock=False)
@@ -2055,10 +2052,9 @@ class WireGuardDriver(CoreDriver):
                 else:
                     await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface)
                     if "exit_ipv4" in payload or "exit_interface" in payload:
-                        from agent.support.peer_egress import ensure_peer_source_pins
-
-                        await ensure_peer_source_pins(self.store)
-                    await self._sync_bandwidth()
+                        await self._sync_peer_egress()
+                    else:
+                        await self._sync_bandwidth()
                 return merged
         raise AgentError("CLIENT_NOT_FOUND", f"Peer [{peer_id}] not found", 404)
 
@@ -2405,9 +2401,7 @@ class WireGuardDriver(CoreDriver):
             elif routing:
                 await self._sync_peer_egress()
             elif any("exit_ipv4" in raw or "exit_interface" in raw for raw in peers if isinstance(raw, dict)):
-                from agent.support.peer_egress import ensure_peer_source_pins
-
-                await ensure_peer_source_pins(self.store)
+                await self._sync_peer_egress()
         except AgentError:
             await self.store.put_doc(self.key, self._kind, str(previous.get("id")), previous)
             raise
@@ -2986,10 +2980,11 @@ class WireGuardDriver(CoreDriver):
         from agent.support.peer_egress import apply_script_path
 
         script = apply_script_path(self.settings.data_dir)
-        lines.append(f"PostUp = {script.as_posix()} >/dev/null 2>&1 || true")
+        background_guard = '[ "${NETINJA_DEFER_WG_POSTUP:-0}" = 1 ] ||'
+        lines.append(f"PostUp = {background_guard} {script.as_posix()} >/dev/null 2>&1 || true")
         from agent.support.bandwidth import apply_script_path as bandwidth_apply_script
 
-        lines.append(f"PostUp = {bandwidth_apply_script(self.settings.data_dir).as_posix()} %i >/dev/null 2>&1 || true")
+        lines.append(f"PostUp = {background_guard} {bandwidth_apply_script(self.settings.data_dir).as_posix()} %i >/dev/null 2>&1 || true")
         lines.append("")
         return lines
 
@@ -3277,12 +3272,17 @@ class WireGuardDriver(CoreDriver):
         conf = str(self._conf_file(name))
         if not quick:
             return {"name": name, "ok": False, "message": "wg-quick not found"}
-        # PostUp reapplies every peer rule. A few hundred peers on a fresh
-        # host (exit NICs still missing) can take longer than the default 30s,
-        # and killing awg-quick mid-up leaves the userspace daemon half-started.
+        from agent.support.bandwidth import get_manager
+        from agent.support.egress_tasks import get_scheduler
+
+        # The persisted hooks remain available to systemd/manual wg-quick.
+        # API-driven bringup enqueues these same jobs after a successful up.
+        kwargs = {}
+        if sync_egress and get_scheduler() is not None and get_manager() is not None:
+            kwargs["env"] = {**os.environ, "NETINJA_DEFER_WG_POSTUP": "1"}
         try:
             down = await run_exit([quick, "down", conf], check=False, timeout=45)
-            up = await run_exit([quick, "up", conf], check=False, timeout=120)
+            up = await run_exit([quick, "up", conf], check=False, timeout=120, **kwargs)
         except subprocess.TimeoutExpired:
             detail = f"{Path(quick).name} timed out while bringing {name} up"
             return {"name": name, "ok": False, "timed_out": True, "message": detail, "error": detail}

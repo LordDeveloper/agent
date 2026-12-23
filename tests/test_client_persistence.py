@@ -501,3 +501,34 @@ def test_xray_batch_remove_drops_live_user_when_config_row_is_gone(tmp_path: Pat
             await store.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_xray_delete_verifies_runtime_and_startup_config_concurrently(tmp_path):
+    fake = FakeXrayHttpClient()
+    store, driver, _ = await _xray(tmp_path, fake)
+    try:
+        row = await driver.add_client(1, {
+            "id": "8e55a01d-603d-4c9f-bf11-18f294e4abff",
+            "email": "concurrent-delete@example.test",
+        })
+        live_started = asyncio.Event()
+        disk_started = asyncio.Event()
+        verify = driver._verify_removed_clients
+        confirm = driver._confirm_httpapi_persisted
+
+        async def live(*args, **kwargs):
+            live_started.set()
+            await disk_started.wait()
+            return await verify(*args, **kwargs)
+
+        async def disk(*args, **kwargs):
+            disk_started.set()
+            await live_started.wait()
+            return await confirm(*args, **kwargs)
+
+        driver._verify_removed_clients = live
+        driver._confirm_httpapi_persisted = disk
+        assert await asyncio.wait_for(driver.delete_client(1, row["email"]), timeout=2)
+    finally:
+        await store.close()

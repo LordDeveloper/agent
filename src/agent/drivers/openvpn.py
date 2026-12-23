@@ -296,15 +296,15 @@ class OpenVpnDriver(CoreDriver):
         rows = await self.store.list_docs(self.key, self._kind)
         return [self._with_live_pki(row) for row in rows]
 
-    async def get_server(self, server_id: int | str) -> dict[str, Any]:
+    async def get_server(self, server_id: int | str, *, include_pki: bool = True) -> dict[str, Any]:
         doc = await self.store.get_doc(self.key, self._kind, str(server_id))
         if doc and row_visible(self.key, doc.get('scope')):
-            return self._with_live_pki(doc)
+            return self._with_live_pki(doc) if include_pki else doc
         for row in await self.list_servers():
             if not row_visible(self.key, row.get('scope')):
                 continue
             if row.get('name') == server_id or str(row.get('id')) == str(server_id):
-                return self._with_live_pki(row)
+                return self._with_live_pki(row) if include_pki else row
         raise AgentError('CONFIG_NOT_FOUND', f'OpenVPN server [{server_id}] not found', 404)
 
     async def create_server(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -772,11 +772,12 @@ class OpenVpnDriver(CoreDriver):
         *,
         apply: bool = True,
         hold_lock: bool = True,
+        staged_server: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if hold_lock:
             async with self._server_locks.lock(str(server_id)):
-                return await self.add_user(server_id, payload, apply=apply, hold_lock=False)
-        server = await self.get_server(server_id)
+                return await self.add_user(server_id, payload, apply=apply, hold_lock=False, staged_server=staged_server)
+        server = staged_server if staged_server is not None else await self.get_server(server_id, include_pki=False)
         user = apply_panel_identity(normalize_peer(payload), store_kind='agent')
         user.setdefault('email', user.get('name') or str(user['id'])[:8])
 
@@ -791,6 +792,7 @@ class OpenVpnDriver(CoreDriver):
                     payload,
                     apply=apply,
                     hold_lock=False,
+                    staged_server=staged_server,
                 )
 
         user.setdefault('username', _gen_username())
@@ -810,10 +812,11 @@ class OpenVpnDriver(CoreDriver):
         server.setdefault('users', []).append(user)
         if str(server.get('subnet') or '') != subnet_before:
             server['_pending_pool_subnet'] = str(server.get('subnet') or '')
-        await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
-        await self.audit.record('create', f'{self.key}/user/{user.get("id")}')
-        if apply:
-            await self._commit_after_user_change(server, subnet_before)
+        if staged_server is None:
+            await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
+            await self.audit.record('create', f'{self.key}/user/{user.get("id")}')
+            if apply:
+                await self._commit_after_user_change(server, subnet_before)
         return user
 
     async def update_user(
@@ -824,6 +827,7 @@ class OpenVpnDriver(CoreDriver):
         *,
         apply: bool = True,
         hold_lock: bool = True,
+        staged_server: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if hold_lock:
             async with self._server_locks.lock(str(server_id)):
@@ -833,8 +837,9 @@ class OpenVpnDriver(CoreDriver):
                     payload,
                     apply=apply,
                     hold_lock=False,
+                    staged_server=staged_server,
                 )
-        server = await self.get_server(server_id)
+        server = staged_server if staged_server is not None else await self.get_server(server_id, include_pki=False)
         subnet_before = str(server.get('subnet') or '')
         for idx, user in enumerate(server.get('users') or []):
             if str(user.get('id')) == user_id or str(user.get('email')) == user_id:
@@ -868,9 +873,10 @@ class OpenVpnDriver(CoreDriver):
                 server['users'][idx] = merged
                 if str(server.get('subnet') or '') != subnet_before:
                     server['_pending_pool_subnet'] = str(server.get('subnet') or '')
-                await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
-                if apply:
-                    await self._commit_after_user_change(server, subnet_before)
+                if staged_server is None:
+                    await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
+                    if apply:
+                        await self._commit_after_user_change(server, subnet_before)
                 return merged
         raise AgentError('CONFIG_NOT_FOUND', f'OpenVPN user [{user_id}] not found', 404)
 
@@ -878,7 +884,7 @@ class OpenVpnDriver(CoreDriver):
         if hold_lock:
             async with self._server_locks.lock(str(server_id)):
                 return await self.delete_user(server_id, user_id, apply=apply, hold_lock=False)
-        server = await self.get_server(server_id)
+        server = await self.get_server(server_id, include_pki=False)
         _ensure_openvpn_cursor(server)
         users = server.get('users') or []
         filtered = [u for u in users if str(u.get('id')) != user_id and str(u.get('email')) != user_id]
@@ -965,55 +971,68 @@ class OpenVpnDriver(CoreDriver):
         if len(users) > _USER_BATCH_MAX:
             raise AgentError('VALIDATION_ERROR', f'batch exceeds {_USER_BATCH_MAX} users', 422)
 
-        applied = 0
-        failed = 0
-        errors: list[dict[str, Any]] = []
-        applied_users: list[dict[str, Any]] = []
-        subnet_before = str((await self.get_server(server_id)).get('subnet') or '')
-        # One database address can belong to only one row in this batch.
-        # A later row must not steal it back from someone already placed.
-        claimed_by: dict[str, str] = {}
-        for row in users:
-            if not isinstance(row, dict):
-                failed += 1
-                errors.append({'message': 'invalid row'})
-                continue
-            requested = openvpn_host(row.get('address'))
-            owner = str(row.get('id') or row.get('email') or '')
-            if requested:
-                previous = claimed_by.get(requested)
-                if previous is not None and previous != owner:
+        async with self._server_locks.lock(str(server_id)):
+            applied = 0
+            failed = 0
+            errors: list[dict[str, Any]] = []
+            applied_users: list[dict[str, Any]] = []
+            server = await self.get_server(server_id, include_pki=False)
+            subnet_before = str(server.get('subnet') or '')
+            created_ids: list[str] = []
+
+            async def commit_batch() -> None:
+                await self.store.put_doc(self.key, self._kind, str(server['id']), server)
+                await self._commit_after_user_change(server, subnet_before)
+                for user_id in created_ids:
+                    await self.audit.record('create', f'{self.key}/user/{user_id}')
+            # One database address can belong to only one row in this batch.
+            # A later row must not steal it back from someone already placed.
+            claimed_by: dict[str, str] = {}
+            for row in users:
+                if not isinstance(row, dict):
                     failed += 1
-                    errors.append({
-                        'id': row.get('id'),
-                        'email': row.get('email'),
-                        'message': f'OpenVPN address [{requested}] is already in use',
-                    })
+                    errors.append({'message': 'invalid row'})
                     continue
-                claimed_by[requested] = owner
-            try:
-                uid = str(row.get('id') or row.get('email') or '')
-                existing = await self._find_user(server_id, uid) if uid else None
-                if mode == 'update' and existing is None:
-                    raise AgentError('CLIENT_NOT_FOUND', f'User [{uid}] not found', 404)
-                if existing is None or mode in {'upsert', 'create'}:
-                    saved = await self.add_user(server_id, row, apply=False)
-                else:
-                    saved = await self.update_user(server_id, uid, row, apply=False)
-                applied += 1
-                applied_users.append(saved)
-            except AgentError as exc:
-                failed += 1
-                if requested and claimed_by.get(requested) == owner:
-                    claimed_by.pop(requested, None)
-                errors.append({'id': row.get('id'), 'email': row.get('email'), 'message': exc.message})
-                if atomic:
-                    if applied:
-                        await self._commit_after_user_change(await self.get_server(server_id), subnet_before)
-                    raise
-        if applied:
-            await self._commit_after_user_change(await self.get_server(server_id), subnet_before)
-        return {'applied': applied, 'failed': failed, 'errors': errors, 'users': applied_users}
+                requested = openvpn_host(row.get('address'))
+                owner = str(row.get('id') or row.get('email') or '')
+                if requested:
+                    previous = claimed_by.get(requested)
+                    if previous is not None and previous != owner:
+                        failed += 1
+                        errors.append({
+                            'id': row.get('id'),
+                            'email': row.get('email'),
+                            'message': f'OpenVPN address [{requested}] is already in use',
+                        })
+                        continue
+                    claimed_by[requested] = owner
+                try:
+                    uid = str(row.get('id') or row.get('email') or '')
+                    existing = next((user for user in server.get('users') or []
+                                     if uid and uid in {str(user.get('id')), str(user.get('email'))}), None)
+                    if mode == 'update' and existing is None:
+                        raise AgentError('CLIENT_NOT_FOUND', f'User [{uid}] not found', 404)
+                    if existing is None or mode in {'upsert', 'create'}:
+                        user_count = len(server.get('users') or [])
+                        saved = await self.add_user(server_id, row, apply=False, hold_lock=False, staged_server=server)
+                        if len(server.get('users') or []) > user_count:
+                            created_ids.append(str(saved['id']))
+                    else:
+                        saved = await self.update_user(server_id, uid, row, apply=False, hold_lock=False, staged_server=server)
+                    applied += 1
+                    applied_users.append(saved)
+                except AgentError as exc:
+                    failed += 1
+                    if requested and claimed_by.get(requested) == owner:
+                        claimed_by.pop(requested, None)
+                    errors.append({'id': row.get('id'), 'email': row.get('email'), 'message': exc.message})
+                    if atomic:
+                        if applied:
+                            await commit_batch()
+                        raise
+            if applied:
+                await commit_batch()
+            return {'applied': applied, 'failed': failed, 'errors': errors, 'users': applied_users}
 
     async def _find_user(self, server_id: int | str, user_id: str) -> dict[str, Any] | None:
         server = await self.get_server(server_id)
@@ -1460,85 +1479,51 @@ class OpenVpnDriver(CoreDriver):
         instance = instance_name_for_server(server)
         server_dir = self._auth_root() / instance
         ccd_dir = server_dir / 'ccd'
-        operation_id = RuntimeTrace.request_id() or '-'
-        server_id = server.get('id')
-        log.info(
-            'openvpn auth update started core=openvpn server_id=%s operation_id=%s',
-            server_id,
-            operation_id,
-        )
-        try:
-            server_dir.mkdir(parents=True, exist_ok=True)
-            ccd_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            log.error(
-                'openvpn auth dir create failed core=openvpn server_id=%s operation_id=%s error=%s',
-                server_id,
-                operation_id,
-                exc,
-            )
-            raise AgentError('EXEC_ERROR', f'OpenVPN auth directory was not created: {exc}', 500) from exc
-
-        enabled_names: list[str] = []
+        passwd_path = server_dir / 'passwd'
         subnet = str(server.get('subnet') or '')
         ccd_bodies: dict[str, str] = {}
         for user in server.get('users') or []:
             if not isinstance(user, dict) or not record_is_enabled(user):
                 continue
             username = str(user.get('username') or '').strip()
-            if not username:
-                continue
-            enabled_names.append(username)
             content = render_ccd_file(user, subnet=subnet)
-            if content:
+            if username and content:
                 ccd_bodies[username] = content
 
         passwd_body = render_passwd([server])
-        passwd_path = server_dir / 'passwd'
+
+        def inspect_ccd() -> tuple[list[tuple[str, str]], list[Path]]:
+            ccd_dir.mkdir(parents=True, exist_ok=True)
+            existing = {path.name: path for path in ccd_dir.iterdir() if path.is_file()}
+            changed = [
+                (username, content) for username, content in ccd_bodies.items()
+                if username not in existing or existing[username].read_text(encoding='utf-8') != content
+            ]
+            return changed, [path for username, path in existing.items() if username not in ccd_bodies]
+
         try:
-            await aiofs.atomic_write(passwd_path, passwd_body, mode=0o640)
-            for username, content in ccd_bodies.items():
+            changed, stale = await asyncio.to_thread(inspect_ccd)
+            for username, content in changed:
                 await aiofs.atomic_write(ccd_dir / username, content, mode=0o644)
+            # New users need their CCD before they can authenticate. Revoke
+            # deleted users' credentials before removing their CCD.
+            await aiofs.atomic_write(passwd_path, passwd_body, mode=0o640)
+            await asyncio.to_thread(ccd_dir.chmod, 0o755)
+            await asyncio.to_thread(self._chown_openvpn_readable, passwd_path)
+            await asyncio.to_thread(self._chown_openvpn_readable, ccd_dir)
+            for path in stale:
+                await aiofs.remove(path, missing_ok=True)
+            written = await aiofs.read_text(passwd_path)
         except OSError as exc:
-            log.error(
-                'openvpn auth write failed core=openvpn server_id=%s operation_id=%s error=%s',
-                server_id,
-                operation_id,
-                exc,
-            )
-            raise AgentError('EXEC_ERROR', f'OpenVPN auth files were not written: {exc}', 500) from exc
-
-        for stale in ccd_dir.glob('*'):
-            if stale.is_file() and stale.name not in ccd_bodies:
-                try:
-                    stale.unlink()
-                except OSError as exc:
-                    raise AgentError('EXEC_ERROR', f'OpenVPN CCD cleanup failed: {exc}', 500) from exc
-
-        try:
-            ccd_dir.chmod(0o755)
-        except OSError:
-            pass
-        self._chown_openvpn_readable(passwd_path)
-        self._chown_openvpn_readable(ccd_dir)
-
-        try:
-            written = passwd_path.read_text(encoding='utf-8')
-        except OSError as exc:
-            raise AgentError('EXEC_ERROR', f'OpenVPN passwd could not be read back: {exc}', 500) from exc
-        for username in enabled_names:
-            if not any(line.startswith(username + ' ') or line == username for line in written.splitlines()):
-                log.error(
-                    'openvpn auth verification failed core=openvpn server_id=%s operation_id=%s',
-                    server_id,
-                    operation_id,
-                )
-                raise AgentError('EXEC_ERROR', 'OpenVPN passwd does not contain the user after write', 500)
-        log.info(
-            'openvpn persistent configuration updated core=openvpn server_id=%s users=%s operation_id=%s',
-            server_id,
-            len(enabled_names),
-            operation_id,
+            raise AgentError('EXEC_ERROR', f'OpenVPN auth files were not written or verified: {exc}', 500) from exc
+        if written != passwd_body:
+            raise AgentError('EXEC_ERROR', 'OpenVPN passwd does not match the saved credentials', 500)
+        log.debug(
+            'openvpn persistent configuration updated server=%s changed_ccd=%s removed_ccd=%s operation_id=%s',
+            server.get('id'),
+            len(changed),
+            len(stale),
+            RuntimeTrace.request_id() or '-',
         )
 
     async def _apply_all_configs(self) -> None:
