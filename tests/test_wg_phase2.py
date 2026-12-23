@@ -24,6 +24,7 @@ from agent.support.peer_egress import (
 @pytest.fixture(autouse=True)
 def source_pin_state(tmp_path, monkeypatch):
     monkeypatch.setenv("NETINJA_PUBLIC_SOURCE_PIN", str(tmp_path / "source-pin.json"))
+    monkeypatch.setattr("agent.support.public_source_pin._UNIT_PATH", tmp_path / "netinja-srcpin.service")
 
 
 class _Audit:
