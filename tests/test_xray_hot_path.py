@@ -189,6 +189,32 @@ def test_single_client_upsert_looks_up_one_email(client: TestClient, fake_xray: 
     assert not any(email is None for _tag, email in calls)
 
 
+def test_billing_reuses_client_counters_without_fetching_inbound_totals(client: TestClient, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    app = client.app
+    registry = app.state.registry
+    driver = registry.get("xray")
+    monkeypatch.setattr(registry.settings, "traffic_xray_reset_stats", False)
+    monkeypatch.setattr(driver, "_usage_identity_rows", AsyncMock(return_value=[(1, "inbound-1", [("id", "user")])]))
+    monkeypatch.setattr(driver, "_quota_index", AsyncMock(return_value={}))
+    query = AsyncMock(side_effect=[
+        {"user": {"user": {"downlink": 80, "uplink": 20}}},
+        {"user": {"user": {"downlink": 80, "uplink": 20}}},
+        {"inbound": {"inbound-1": {"downlink": 120, "uplink": 30}}},
+    ])
+    monkeypatch.setattr(driver, "_api_call", query)
+
+    for _ in range(2):
+        _, snapshot, _ = client.portal.call(app.state.traffic._read_core_usage_snapshot, registry, "xray")
+        assert snapshot.inbounds[0].clients[0].incoming == 80
+    assert [call.args[1] for call in query.await_args_list] == ["user>>>"]
+
+    full = client.portal.call(driver.usage_snapshot)
+    assert full.inbounds[0].incoming == 120
+    assert [call.args[1] for call in query.await_args_list] == ["user>>>", "user>>>", "inbound>>>"]
+
+
 def test_usage_snapshot_does_not_list_live_inbounds(client: TestClient, fake_xray: FakeXrayHttpClient):
     headers = {"Authorization": "Bearer dev-token"}
     assert client.post("/api/v1/cores/xray/inbounds", headers=headers, json=_sample_inbound(60, 4460)).status_code == 200

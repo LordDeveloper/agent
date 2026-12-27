@@ -399,13 +399,11 @@ class TrafficService:
             reset_xray = core_key == "xray" and bool(
                 getattr(registry.settings, "traffic_xray_reset_stats", False)
             )
-            cache_hit: bool | None = None
-            if core_key == "xray" and not reset_xray:
-                max_age = getattr(driver, "_usage_cache_max_age", lambda: 5.0)()
-                cache_hit = getattr(driver, "cached_usage_snapshot", lambda _a: None)(max_age) is not None
-            snapshot = await self._await_usage_snapshot(driver, core_key, reset_xray=reset_xray)
-            if core_key == "xray" and cache_hit is not None:
-                log.debug("traffic sample xray cache=%s", "hit" if cache_hit else "miss")
+            billing_snapshot = getattr(driver, "billing_usage_snapshot", None) if core_key == "xray" else None
+            if not reset_xray and callable(billing_snapshot):
+                snapshot = await billing_snapshot()
+            else:
+                snapshot = await self._await_usage_snapshot(driver, core_key, reset_xray=reset_xray)
             if core_key == "xray" and reset_xray:
                 log.debug("traffic sample xray reset_stats=on")
             snapshot_ms = int((time.monotonic() - started) * 1000)

@@ -229,6 +229,7 @@ class XrayDriver(CoreDriver):
         self._usage_flight: asyncio.Task | None = None
         self._usage_waiters = 0
         self._usage_cache: tuple[float, UsageSnapshotModel] | None = None
+        self._billing_usage_cache: tuple[float, UsageSnapshotModel] | None = None
         self._quota_index_cache: tuple[float, dict[str, dict[str, Any]]] | None = None
         self._quota_cache_revision = 0
         # id/uuid/password → email, so a later GET does not list every user.
@@ -4176,15 +4177,36 @@ class XrayDriver(CoreDriver):
             self._usage_cache = (time.monotonic(), snapshot)
         return snapshot
 
-    async def _build_usage_snapshot(self, *, reset_stats: bool = False) -> UsageSnapshotModel:
+    async def billing_usage_snapshot(self) -> UsageSnapshotModel:
+        """Read cumulative client counters without querying Xray inbound aggregates."""
+        max_age = self._usage_cache_max_age()
+        cached = self.cached_usage_snapshot(max_age)
+        if cached is not None:
+            return await self._clip_usage_snapshot(cached)
+
+        billing = self._billing_usage_cache
+        if billing is not None and time.monotonic() - billing[0] <= max_age:
+            return await self._clip_usage_snapshot(billing[1])
+
+        snapshot = await self._build_usage_snapshot(include_inbound_counters=False)
+        self._billing_usage_cache = (time.monotonic(), snapshot)
+        return await self._clip_usage_snapshot(snapshot)
+
+    async def _build_usage_snapshot(
+        self, *, reset_stats: bool = False, include_inbound_counters: bool = True,
+    ) -> UsageSnapshotModel:
         reset_kw = {"reset": True} if reset_stats else {}
-        user_groups, inbound_groups, identity_rows, quota_index = await gather_independent(
+        queries = [
             self._api_call("stats_query_grouped", "user>>>", "user", **reset_kw),
-            self._api_call("stats_query_grouped", "inbound>>>", "inbound", **reset_kw),
             self._usage_identity_rows(),
             self._quota_index(),
-            return_exceptions=True,
+        ]
+        if include_inbound_counters:
+            queries.append(self._api_call("stats_query_grouped", "inbound>>>", "inbound", **reset_kw))
+        user_groups, identity_rows, quota_index, *aggregates = await gather_independent(
+            *queries, return_exceptions=True,
         )
+        inbound_groups = aggregates[0] if aggregates else {}
         if isinstance(user_groups, BaseException):
             raise user_groups
         if isinstance(inbound_groups, BaseException):
