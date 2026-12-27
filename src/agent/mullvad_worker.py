@@ -59,7 +59,7 @@ async def mullvad_worker_loop(
                 log.exception("mullvad auto_fallback flag read failed; skipping automatic switches")
 
             if auto_fallback:
-                result = await service.fallback(refresh=False)
+                result = await service.fallback(refresh=False, automatic=True)
                 changed = len(result.get("changed") or [])
                 failed = len(result.get("failed") or [])
                 if changed or failed:

@@ -538,6 +538,33 @@ def test_fallback_skips_when_handshake_is_recent(tmp_path: Path, monkeypatch):
     assert parsed["peers"][0]["PublicKey"] == PUB_FRA
 
 
+def test_failed_egress_probe_can_switch_despite_recent_handshake(tmp_path: Path, monkeypatch):
+    svc = _service(
+        tmp_path,
+        probe=lambda host, _port: (True, 5 if host == "2.2.2.2" else 90),
+    )
+    path = tmp_path / "wg" / "de.conf"
+    path.write_text(dump_wg_conf({
+        "interface": {"PrivateKey": PRIV, "Address": "10.64.9.9/32", "Table": "off"},
+        "peers": [{"PublicKey": PUB_FRA, "Endpoint": "1.1.1.1:51820", "AllowedIPs": "0.0.0.0/0"}],
+    }), encoding="utf-8")
+    run_sync(svc.refresh_bindings())
+    run_sync(svc.save_settings(relay_metric="speed"))
+    monkeypatch.setattr(svc, "_iface_up", lambda _iface: True)
+    monkeypatch.setattr(svc, "_has_recent_handshake", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(svc, "_sync_iface", lambda *_args, **_kwargs: None)
+    health = iter([False, True])
+    monkeypatch.setattr(svc, "_iface_healthy", lambda _iface: next(health))
+
+    result = run_sync(svc.fallback_iface("de", probe_failed=True))
+    assert result["status"] == "changed"
+    events = run_sync(svc.fallback_events())
+    assert len(events) == 1
+    assert events[0]["previous_hostname"] == "de-fra-wg-001"
+    assert events[0]["hostname"] == "de-ber-wg-001"
+    assert events[0]["egress_ok"] is True
+
+
 def test_fallback_iface_uses_country_from_iface_name(tmp_path: Path, monkeypatch):
     svc = _service(
         tmp_path,

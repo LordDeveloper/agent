@@ -225,6 +225,11 @@ async def mullvad_country_relays(country_code: str, request: Request, ping: bool
     return {"success": True, "ping_status": "running", "ping_id": ping_id, **payload}
 
 
+@router.get("/fallback-events")
+async def mullvad_fallback_events(request: Request):
+    return {"success": True, "events": await service_from_app(request).fallback_events()}
+
+
 @router.get("/status")
 async def mullvad_status(request: Request, probe: bool = False, refresh: bool = True):
     try:

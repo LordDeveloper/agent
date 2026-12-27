@@ -44,8 +44,7 @@ def test_single_node_ping_uses_the_selected_interface():
 def test_probe_targets_prefer_literal_ip():
     assert PROBE_TARGETS[0][0].startswith('http://1.1.1.1')
     assert PROBE_TARGETS[1][0].startswith('http://1.0.0.1')
-    assert len(PROBE_TARGETS) >= 4
-    assert len(node_probe.PROBE_URLS) >= 8
+    assert all(url.endswith("/cdn-cgi/trace") for url in node_probe.PROBE_URLS)
 
 
 def test_rotated_probe_targets_shifts_start():

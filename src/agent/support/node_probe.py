@@ -29,16 +29,6 @@ Runner = Callable[..., Any]
 PROBE_URLS: tuple[str, ...] = (
     'http://1.1.1.1/cdn-cgi/trace',
     'http://1.0.0.1/cdn-cgi/trace',
-    'http://8.8.8.8/',
-    'http://8.8.4.4/',
-    'http://9.9.9.9/',
-    'http://149.112.112.112/',
-    'http://208.67.222.222/',
-    'http://208.67.220.220/',
-    'http://94.140.14.14/',
-    'http://94.140.15.15/',
-    'http://185.228.168.9/',
-    'http://76.76.2.0/',
 )
 # Back-compat for tests / imports that still reference PROBE_TARGETS.
 PROBE_TARGETS: tuple[tuple[str, frozenset[int]], ...] = tuple(

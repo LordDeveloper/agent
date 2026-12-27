@@ -133,7 +133,7 @@ async def _run_probe_fallbacks(*, store: Store, settings: Any) -> None:
             return
 
         try:
-            relays = await maybe_await(service.fetch())
+            relays = await service.catalog_relays()
             await service.refresh_bindings(relays)
         except Exception:
             log.exception("mullvad probe fallback catalog unavailable")
@@ -141,7 +141,7 @@ async def _run_probe_fallbacks(*, store: Store, settings: Any) -> None:
 
         async def _one(iface: str) -> None:
             try:
-                result = await maybe_await(service.fallback_iface(iface, relays=relays))
+                result = await maybe_await(service.fallback_iface(iface, relays=relays, probe_failed=True))
                 if result and result.get("status") == "changed":
                     log.info("mullvad probe fallback iface=%s %s", iface, result.get("message"))
                 elif result and result.get("status") == "failed":
@@ -218,7 +218,11 @@ def _failed_probe_ifaces(nodes: list[Any], result: dict[str, Any]) -> list[str]:
     failed: list[str] = []
     by_id = {str(item.get("id")): item for item in nodes if isinstance(item, dict)}
     for row in result.get("nodes") or []:
-        if not isinstance(row, dict) or row.get("ok"):
+        if not isinstance(row, dict):
+            continue
+        checks = row.get("checks") or {}
+        handshake_only = any(isinstance(check, dict) and check.get("via") == "handshake" for check in checks.values())
+        if row.get("ok") and not handshake_only:
             continue
         raw = by_id.get(str(row.get("id")))
         iface = ""

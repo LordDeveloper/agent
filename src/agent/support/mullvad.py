@@ -8,6 +8,7 @@ iface name — and panel exit_interface — stay unchanged.
 """
 
 import asyncio
+import fcntl
 import ipaddress
 import json
 import re
@@ -50,6 +51,8 @@ KIND_SETTINGS = "settings"
 KIND_LOCATION = "location"
 KIND_DISABLED_TUNNEL = "disabled-tunnel"
 KIND_CATALOG = "catalog"
+KIND_FALLBACK_EVENT = "fallback-event"
+FALLBACK_EVENT_LIMIT = 128
 CATALOG_ID = "relays"
 CATALOG_AT_KEY = "catalog_at"
 CORE = "mullvad"
@@ -1403,7 +1406,7 @@ class MullvadService:
         await self._put_binding(country_code=code, iface=iface, relay=relay, adopted=bool((bind or {}).get("adopted")))
         return self._present_binding(await self.binding_for(code) or {})
 
-    async def fallback_iface(self, iface: str, *, relays: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    async def fallback_iface(self, iface: str, *, relays: list[dict[str, Any]] | None = None, probe_failed: bool = False) -> dict[str, Any] | None:
         name = str(iface or "").strip()
         if not name:
             return None
@@ -1412,22 +1415,22 @@ class MullvadService:
             await self.refresh_bindings(relays)
         for bind in await self.bindings():
             if str(bind.get("iface") or "").strip() == name:
-                return await self._fallback_one(bind, relays)
+                return await self._fallback_one(bind, relays, probe_failed=probe_failed, automatic=probe_failed)
         code = country_for_iface_name(name)
         if not code:
             log.warning("mullvad fallback skipped iface=%s: no country binding", name)
             return None
         bind = await self.binding_for(code) or {}
         live = await self._live_peer(name) or {}
-        hostname = str(bind.get("hostname") or "")
-        if not hostname:
-            match = match_relay(
-                relays,
-                pubkey=str(live.get("public_key") or ""),
-                endpoint_host=str(live.get("endpoint") or ""),
-            )
-            if match:
-                hostname = str(match.get("hostname") or "")
+        match = match_relay(
+            relays,
+            pubkey=str(live.get("public_key") or ""),
+            endpoint_host=str(live.get("endpoint") or ""),
+        )
+        if match is None or canonical_country_code(str(match.get("country_code") or "")) != code:
+            log.debug("mullvad fallback skipped iface=%s: no verified Mullvad peer", name)
+            return None
+        hostname = str(match.get("hostname") or "")
         synthesized = {
             **bind,
             "country_code": code,
@@ -1436,9 +1439,9 @@ class MullvadService:
             "adopted": bool(bind.get("adopted", True)),
         }
         log.info("mullvad fallback iface=%s country=%s hostname=%s", name, code, hostname or "-")
-        return await self._fallback_one(synthesized, relays)
+        return await self._fallback_one(synthesized, relays, probe_failed=probe_failed, automatic=probe_failed)
 
-    async def fallback(self, country_code: str | None = None, *, optimize: bool = False, refresh: bool = True) -> dict[str, Any]:
+    async def fallback(self, country_code: str | None = None, *, optimize: bool = False, refresh: bool = True, automatic: bool = False) -> dict[str, Any]:
         relays = await maybe_await(self.fetch())
         if refresh:
             await self.refresh_bindings(relays)
@@ -1458,7 +1461,7 @@ class MullvadService:
         failed: list[dict[str, Any]] = []
         async def check(bind: dict[str, Any]) -> dict[str, Any]:
             try:
-                return await self._fallback_one(bind, relays, optimize=optimize)
+                return await self._fallback_one(bind, relays, optimize=optimize, automatic=automatic)
             except Exception as exc:
                 log.warning("mullvad fallback failed iface=%s: %s", bind.get("iface"), exc)
                 return {**self._present_binding(bind), "status": "failed", "message": str(exc)}
@@ -1925,18 +1928,58 @@ class MullvadService:
             "state": state,
         }
 
+    async def fallback_events(self) -> list[dict[str, Any]]:
+        rows = await self.store.list_docs(CORE, KIND_FALLBACK_EVENT)
+        return sorted(rows, key=lambda row: (row["created_at"], row["id"]))[-FALLBACK_EVENT_LIMIT:]
+
+    async def _record_fallback_event(self, iface: str, previous: str, result: dict[str, Any]) -> None:
+        hostname = str(result.get("hostname") or "")
+        if not hostname or hostname.lower() == previous.lower():
+            return
+
+        event_id = uuid.uuid4().hex
+        await self.store.put_doc(CORE, KIND_FALLBACK_EVENT, event_id, {
+            "id": event_id,
+            "created_at": int(time.time()),
+            "iface": iface,
+            "country_code": result.get("country_code"),
+            "previous_hostname": previous,
+            "hostname": hostname,
+            "egress_ok": bool(result.get("egress_ok")),
+        })
+        rows = await self.store.list_docs(CORE, KIND_FALLBACK_EVENT)
+        for row in sorted(rows, key=lambda row: (row["created_at"], row["id"]))[:-FALLBACK_EVENT_LIMIT]:
+            await self.store.delete_doc(CORE, KIND_FALLBACK_EVENT, row["id"])
+
     async def _fallback_one(
         self,
         bind: dict[str, Any],
         relays: list[dict[str, Any]],
         *,
         optimize: bool = False,
+        probe_failed: bool = False,
+        automatic: bool = False,
     ) -> dict[str, Any]:
         iface = normalize_exit_interface(bind.get("iface"))
         if not iface:
             return {**self._present_binding(bind), "status": "failed", "message": "missing iface"}
         async with self._tunnel_locks.lock(iface):
-            return await self._fallback_locked(bind, relays, optimize=optimize)
+            # The API probe and periodic worker are independent processes.
+            with (self.config_dir / f".{iface}.agent-fallback.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return {**self._present_binding(bind), "status": "ok", "message": "fallback already running"}
+                latest = await self.binding_for(str(bind.get("country_code") or ""))
+                if latest and latest.get("iface") == iface:
+                    bind = latest
+                result = await self._fallback_locked(bind, relays, optimize=optimize, probe_failed=probe_failed)
+                if automatic and result.get("status") == "changed":
+                    try:
+                        await self._record_fallback_event(iface, str(bind.get("hostname") or ""), result)
+                    except Exception:
+                        log.exception("mullvad fallback event write failed iface=%s", iface)
+                return result
 
     async def _fallback_locked(
         self,
@@ -1944,6 +1987,7 @@ class MullvadService:
         relays: list[dict[str, Any]],
         *,
         optimize: bool = False,
+        probe_failed: bool = False,
     ) -> dict[str, Any]:
         code = canonical_country_code(str(bind.get("country_code") or ""))
         if code:
@@ -1966,7 +2010,7 @@ class MullvadService:
 
         # Recent handshake = tunnel is exchanging data. Curl egress often flakes under
         # ads/dns/load; switching relays then kills traffic about one worker cycle later.
-        if self._iface_up(iface) and not optimize and await self._has_recent_handshake(iface, max_age=180):
+        if not probe_failed and not optimize and self._iface_up(iface) and await self._has_recent_handshake(iface, max_age=180):
             return {
                 **presented,
                 "status": "ok",
@@ -1986,7 +2030,7 @@ class MullvadService:
             return {**presented, "status": "failed", "message": last_error}
 
         metric = await self.relay_metric()
-        if metric == RELAY_METRIC_SPEED:
+        if metric == RELAY_METRIC_SPEED and optimize:
             return await self._fallback_one_by_speed(
                 bind,
                 candidates,
@@ -2067,7 +2111,7 @@ class MullvadService:
                 if wait > 0:
                     await asyncio.sleep(wait)
                 if await maybe_await(self._iface_healthy(iface)):
-                    return last_changed
+                    return {**last_changed, "egress_ok": True}
                 log.warning(
                     "mullvad fallback still unhealthy country=%s iface=%s hostname=%s",
                     code,
