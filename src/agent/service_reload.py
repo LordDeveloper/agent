@@ -71,16 +71,24 @@ async def reload_stored_services(
                 total=total,
             ),
         )
-        _tick(progress, index, total, f"{key}: done")
+        state = "failed" if not cores[key]["ok"] else "skipped" if cores[key].get("skipped") else "done"
+        _tick(progress, index, total, f"{key}: {state}")
 
     for key in _TAIL_STEPS:
         index += 1
         _tick(progress, index, total, f"{key}: reloading")
         if key == "mullvad":
-            cores[key] = await _safe("mullvad", lambda: _reload_mullvad(settings, store))
+            cores[key] = await _safe(
+                "mullvad",
+                lambda: _reload_mullvad(
+                    settings, store,
+                    on_progress=lambda detail: _tick(progress, index, total, f"mullvad: {detail}"),
+                ),
+            )
         else:
             cores[key] = await _safe("peer_egress", lambda: _reload_peer_egress(settings, store))
-        _tick(progress, index, total, f"{key}: done")
+        state = "failed" if not cores[key]["ok"] else "skipped" if cores[key].get("skipped") else "done"
+        _tick(progress, index, total, f"{key}: {state}")
 
     ok = all(bool(row.get("ok")) for row in cores.values())
     log.info("service reload finished ok=%s", ok)
@@ -115,7 +123,10 @@ async def _reload_core(
     if key in {"wireguard", "amnezia"}:
         return await _reload_tunnel_core(driver, key=key, progress=progress, step=step, total=total)
     if key == "l2tp":
-        return await _reload_l2tp(driver, store=driver.store)
+        return await _reload_l2tp(
+            driver, store=driver.store,
+            on_progress=lambda detail: _tick(progress, step, total, f"l2tp: {detail}"),
+        )
     if key == "openvpn":
         return await _reload_openvpn(driver)
     return {"ok": True, "skipped": True, "reason": "unsupported core"}
@@ -330,15 +341,15 @@ async def _reload_tunnel_core(
     return payload
 
 
-async def _reload_l2tp(driver: Any, *, store: Any) -> dict[str, Any]:
+async def _reload_l2tp(driver: Any, *, store: Any, on_progress: Callable[[str], None]) -> dict[str, Any]:
     from agent.support.l2tp_companion import sync_companions
 
     servers = filter_visible(list(await maybe_await(driver.list_servers()) or []), driver.key)
     if not servers:
         return {"ok": True, "skipped": True, "reason": "no servers in store"}
-    await driver._apply_all_configs()
+    on_progress(f"Synchronizing companion accounts for {len(servers)} server(s)")
     companion = await sync_companions(store)
-    await driver.reconcile_runtime()
+    on_progress("Applying configuration and starting IPsec/xl2tpd")
     result = await driver.enable()
     payload: dict[str, Any] = {
         "ok": True,
@@ -411,14 +422,24 @@ async def _reload_openvpn(driver: Any) -> dict[str, Any]:
     }
 
 
-async def _reload_mullvad(settings: Any, store: Any) -> dict[str, Any]:
+async def _reload_mullvad(settings: Any, store: Any, *, on_progress: Callable[[str], None]) -> dict[str, Any]:
     from agent.support.mullvad import MullvadService
 
-    service = MullvadService(store, config_dir=settings.wireguard_config_dir)
-    result = await service.reload_bindings()
+    from agent.support.interface_lifecycle import lifecycle_limits
+
+    limit, timeout = lifecycle_limits(settings)
+    service = MullvadService(
+        store, config_dir=settings.wireguard_config_dir,
+        lifecycle_concurrency=limit, lifecycle_timeout=timeout,
+    )
+    result = await service.reload_bindings(on_progress=on_progress)
     if not isinstance(result, dict):
         return {"ok": True}
     result.setdefault("ok", True)
+    if not result["ok"] and result.get("failed"):
+        result["error"] = "; ".join(
+            f"{row['iface']}: {row['error']}" for row in result["failed"][:3]
+        )
     return result
 
 

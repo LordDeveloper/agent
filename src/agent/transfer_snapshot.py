@@ -521,7 +521,7 @@ async def apply_snapshot(
     if not isinstance(reloaded, dict):
         reloaded = {"ok": True}
     reloaded.setdefault("ok", True)
-    report_progress(_STEPS, _STEPS, "Reload finished")
+    report_progress(_STEPS, _STEPS, "Reload finished" if reloaded["ok"] else "Reload finished with errors")
     return {
         "ok": bool(reloaded.get("ok")),
         "enabled_cores": enabled,

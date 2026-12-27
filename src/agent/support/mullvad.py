@@ -2300,7 +2300,7 @@ class MullvadService:
             return False
         return match_relay(catalog, pubkey=str(peers[0].get("PublicKey") or ""), endpoint_host=str(peers[0].get("Endpoint") or "")) is not None
 
-    async def _apply_relay(self, iface: str, relay: dict[str, Any]) -> None:
+    async def _apply_relay(self, iface: str, relay: dict[str, Any], *, persist: bool = True) -> None:
         settings = await self.settings()
         account = await self._effective_account(iface)
         path = conf_path(self.config_dir, iface)
@@ -2341,10 +2341,11 @@ class MullvadService:
         atomic_write_sync(path, dump_wg_conf(parsed), mode=0o600)
         if not await self._tunnel_disabled(iface):
             await maybe_await(self._sync_iface(iface, path))
-            try:
-                await self._ensure_persist_unit(iface)
-            except Exception as exc:
-                log.warning("mullvad persist unit failed iface=%s: %s", iface, exc)
+            if persist:
+                try:
+                    await self._ensure_persist_unit(iface)
+                except Exception as exc:
+                    log.warning("mullvad persist unit failed iface=%s: %s", iface, exc)
         # Seed account settings from conf only when missing — never wipe relay_metric.
         current = await self.store.get_doc(CORE, KIND_SETTINGS, SETTINGS_ID) or {}
         if not (settings["default_account_id"] or settings["tunnel_accounts"].get(iface)) and (
@@ -2361,7 +2362,7 @@ class MullvadService:
                 seeded["selection_mode"] = mode
             await self.store.put_doc(CORE, KIND_SETTINGS, SETTINGS_ID, seeded)
 
-    async def reload_bindings(self) -> dict[str, Any]:
+    async def reload_bindings(self, *, on_progress: Callable[[str], None] | None = None) -> dict[str, Any]:
         """Recreate missing Mullvad confs from stored bindings and bring tunnels up.
 
         A live interface with a conf file on disk is left up. A deleted conf is
@@ -2371,7 +2372,11 @@ class MullvadService:
         restored: list[str] = []
         persisted: list[str] = []
         failed: list[dict[str, str]] = []
-        binds = await self.bindings()
+        binds = {
+            iface: bind
+            for bind in await self.bindings()
+            if (iface := normalize_exit_interface(bind.get("iface")))
+        }
         if not binds:
             return {
                 "ok": True,
@@ -2383,12 +2388,13 @@ class MullvadService:
                 "failed": failed,
             }
 
-        for bind in binds:
-            iface = normalize_exit_interface(str(bind.get("iface") or ""))
-            if not iface or await self._tunnel_disabled(iface):
-                continue
-            path = conf_path(self.config_dir, iface)
-            try:
+        finished = 0
+
+        async def restore(iface: str, bind: dict[str, Any]) -> None:
+            async with self._tunnel_locks.lock(iface):
+                if await self._tunnel_disabled(iface):
+                    return
+                path = conf_path(self.config_dir, iface)
                 parsed = read_conf(path) if path.is_file() else None
                 if parsed is None:
                     await self._rewrite_conf_from_binding(iface, bind, await self._effective_account(iface))
@@ -2397,14 +2403,35 @@ class MullvadService:
                     await maybe_await(self._sync_iface(iface, path))
                     restored.append(iface)
                 unit = await self._ensure_persist_unit(iface)
-                if unit.get("ok"):
+                if unit.get("ok") and unit.get("started") is not False:
                     persisted.append(iface)
                 elif not unit.get("skipped"):
-                    failed.append({"iface": iface, "error": str(unit.get("reason") or "persist unit failed")})
+                    raise AgentError("EXEC_ERROR", str(unit.get("reason") or "persist unit failed"), 500)
+
+        async def restore_one(iface: str, bind: dict[str, Any]) -> None:
+            nonlocal finished
+            log.info("mullvad reload started iface=%s", iface)
+            try:
+                await asyncio.wait_for(restore(iface, bind), timeout=self.lifecycle_timeout)
+            except asyncio.TimeoutError:
+                message = f"reload timed out after {self.lifecycle_timeout:g}s"
+                log.warning("mullvad reload failed iface=%s: %s", iface, message)
+                failed.append({"iface": iface, "error": message})
             except Exception as exc:
                 message = getattr(exc, "message", None) or str(exc)
                 log.warning("mullvad reload failed iface=%s: %s", iface, message)
                 failed.append({"iface": iface, "error": message})
+            finally:
+                finished += 1
+            if on_progress:
+                on_progress(f"{finished}/{len(binds)} interfaces checked · {iface}")
+
+        if on_progress:
+            on_progress(f"Restoring {len(binds)} interface(s)")
+        await bounded_gather(
+            [lambda iface=iface, bind=bind: restore_one(iface, bind) for iface, bind in binds.items()],
+            limit=self.lifecycle_concurrency,
+        )
         return {
             "ok": not failed,
             "skipped": False,
@@ -2439,7 +2466,7 @@ class MullvadService:
                 f"Cannot rebuild {iface}: stored Mullvad data is missing {', '.join(missing)}",
                 422,
             )
-        await self._apply_relay(iface, {"pubkey": pubkey, "ipv4_addr_in": host})
+        await self._apply_relay(iface, {"pubkey": pubkey, "ipv4_addr_in": host}, persist=False)
 
     async def restore_interfaces(self) -> dict[str, Any]:
         restored: list[str] = []

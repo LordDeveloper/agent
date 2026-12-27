@@ -272,6 +272,39 @@ def test_mullvad_reload_rewrites_a_deleted_conf(tmp_path):
     assert "Endpoint = 185.213.154.0:51820" in text
 
 
+
+async def test_mullvad_reload_reports_each_interface_and_runs_in_parallel(tmp_path, monkeypatch):
+    store = SimpleNamespace(
+        list_docs=AsyncMock(return_value=[{"country_code": name, "iface": name} for name in ("de", "fr")]),
+        get_doc=AsyncMock(return_value=None),
+    )
+    service = MullvadService(store, config_dir=tmp_path, lifecycle_concurrency=2)
+    for iface in ("de", "fr"):
+        (tmp_path / f"{iface}.conf").write_text("[Interface]\nAddress = 10.64.0.8/32\n")
+    entered = set()
+    both_entered = asyncio.Event()
+    updates = []
+
+    async def bring_up(iface, _path):
+        entered.add(iface)
+        if len(entered) == 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=1)
+        if iface == "fr":
+            raise AgentError("EXEC_ERROR", "Could not bring up tunnel", 500)
+
+    monkeypatch.setattr(service, "_iface_up", lambda _iface: False)
+    monkeypatch.setattr(service, "_sync_iface", bring_up)
+    monkeypatch.setattr(service, "_ensure_persist_unit", AsyncMock(return_value={"ok": True}))
+
+    result = await service.reload_bindings(on_progress=updates.append)
+
+    assert result["ok"] is False
+    assert result["restored"] == result["persisted"] == ["de"]
+    assert result["failed"] == [{"iface": "fr", "error": "Could not bring up tunnel"}]
+    assert updates[0] == "Restoring 2 interface(s)"
+    assert updates[-1].startswith("2/2 interfaces checked")
+
 def test_mullvad_reload_keeps_a_live_conf(tmp_path):
     conf = tmp_path / "wg" / "de.conf"
     conf.parent.mkdir()
