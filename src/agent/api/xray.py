@@ -369,6 +369,19 @@ async def put_config(body: dict[str, Any], xray: XrayDriver = Depends(get_xray))
     return {"success": True, "result": result}
 
 
+@router.put("/config/restore")
+async def restore_config_parts(body: dict[str, Any], xray: XrayDriver = Depends(get_xray)):
+    outbounds = body.get("outbounds", [])
+    sections = body.get("sections", {})
+    if not isinstance(outbounds, list) or not isinstance(sections, dict) or not (outbounds or sections):
+        raise_agent_error("VALIDATION_ERROR", "Provide outbounds or managed config sections", 422)
+    try:
+        result = await xray.restore_config_parts(outbounds, sections)
+    except AgentError as exc:
+        raise_agent_error(exc.code, exc.message, exc.status)
+    return {"success": True, "result": result}
+
+
 @router.post("/ensure-traffic-stats")
 async def ensure_traffic_stats(xray: XrayDriver = Depends(get_xray)):
     """Enable stats/policy/StatsService on disk without a full config round-trip."""

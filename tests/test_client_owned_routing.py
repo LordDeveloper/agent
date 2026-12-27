@@ -133,6 +133,24 @@ async def test_unchanged_routing_on_quota_update_does_not_schedule_a_rewrite(tmp
         await store.close()
 
 
+
+async def test_routing_batches_distinct_outbounds_and_shared_ads_sink(tmp_path, monkeypatch):
+    fake = FakeXrayHttpClient()
+    store, driver, path = await _xray(tmp_path, fake)
+    calls = persist_routing(fake, path, monkeypatch)
+    try:
+        for index, tag in enumerate(('exit-a', 'exit-b', 'exit-a')):
+            row = client(tag, node_id=f'panel-{index}', email=f'user-{index}@x')
+            row['routing']['ads_domains'] = ['domain:ads.example']
+            await save_clients(driver, 'inbound-1', [row])
+        assert await apply(driver) == {'ok': True}
+        assert calls == ['add_outbounds', 'replace_rules']
+        assert {row['tag'] for row in fake.list_outbounds()} >= {'exit-a', 'exit-b'}
+        assert sum(row['tag'].startswith('agent-block:') for row in fake.list_outbounds()) == 1
+        assert len(fake.list_rules()) == 6
+    finally:
+        await store.close()
+
 async def test_bad_routing_is_rejected_before_credentials_change(tmp_path):
     fake = FakeXrayHttpClient()
     store, driver, _ = await _xray(tmp_path, fake)

@@ -3710,11 +3710,44 @@ class XrayDriver(CoreDriver):
         await self.audit.record("update", "xray/config")
         return result if isinstance(result, dict) else {"ok": True}
 
+    async def restore_config_parts(
+        self, outbounds: list[dict[str, Any]], sections: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Restore tagged outbounds and managed settings in one config apply."""
+        replacements = {}
+        for outbound in outbounds:
+            tag = str(outbound.get("tag") or "").strip() if isinstance(outbound, dict) else ""
+            if not tag:
+                raise AgentError("VALIDATION_ERROR", "Outbound tag is required", 422)
+            replacements[tag] = {**outbound, "tag": tag}
+
+        config = await self.read_config()
+        if replacements:
+            merged = []
+            remaining = dict(replacements)
+            for outbound in config.get("outbounds") or []:
+                tag = str(outbound.get("tag") or "") if isinstance(outbound, dict) else ""
+                merged.append(remaining.pop(tag, outbound))
+            config["outbounds"] = merged + list(remaining.values())
+
+        for section, value in sections.items():
+            self._set_config_section(config, section, value)
+
+        result = await self.apply_config(config)
+        if replacements:
+            await self._ensure_outbound_binds(list(replacements.values()))
+        return result
+
     async def replace_section(self, section: str, value: Any) -> dict[str, Any]:
+        config = await self.read_config()
+        self._set_config_section(config, section, value)
+        return await self.apply_config(config)
+
+    @staticmethod
+    def _set_config_section(config: dict[str, Any], section: str, value: Any) -> None:
         name = str(section or "").strip()
         if name not in MANAGED_SECTIONS:
             raise AgentError("VALIDATION_ERROR", f"Unsupported Xray section [{name}]", 422)
-        config = await self.read_config()
         if value is None:
             config.pop(name, None)
         elif name == "stats":
@@ -3732,7 +3765,6 @@ class XrayDriver(CoreDriver):
             config["routing"] = current
         else:
             config[name] = value
-        return await self.apply_config(config)
 
     async def console(self) -> dict[str, Any]:
         config: dict[str, Any] = {}
@@ -3843,9 +3875,17 @@ class XrayDriver(CoreDriver):
         return await ensure_interface_bind_route(interface)
 
     async def _ensure_outbound_binds(self, outbounds: list[dict[str, Any]]) -> None:
-        from agent.support.xray_exit_bind import ensure_interface_bind_route
+        from agent.support.peer_egress import preserve_public_sources
+        from agent.support.public_source_pin import remember_addresses
+        from agent.support.xray_exit_bind import (
+            ensure_interface_bind_route,
+            ensure_source_address_route,
+            pins_from_outbounds,
+            remember_public_pins,
+        )
 
         seen: set[str] = set()
+        sources = []
         for outbound in outbounds:
             if not isinstance(outbound, dict):
                 continue
@@ -3858,24 +3898,20 @@ class XrayDriver(CoreDriver):
                 seen.add(iface)
                 await ensure_interface_bind_route(iface)
             source = str(outbound.get("sendThrough") or "").strip()
-            if source:
-                from agent.support.peer_egress import pin_public_egress, preserve_public_sources
-                from agent.support.xray_exit_bind import ensure_source_address_route
-
-                raw_mark = sockopt.get("mark") if isinstance(sockopt, dict) else 0
-                try:
-                    mark = int(raw_mark or 0)
-                except (TypeError, ValueError):
-                    mark = 0
-                await preserve_public_sources([source])
-                await pin_public_egress(source, mark)
-                try:
-                    await ensure_source_address_route(source)
-                except Exception:
-                    _log.exception("failed to route sendThrough %s", source)
-        from agent.support.xray_exit_bind import pins_from_outbounds, remember_public_pins
+            if source and source not in sources:
+                sources.append(source)
 
         pins = pins_from_outbounds(outbounds)
+        if pins:
+            await preserve_public_sources([row["ip"] for row in pins])
+            await remember_addresses([(row["ip"], row["mark"]) for row in pins])
+
+        for source in sources:
+            try:
+                await ensure_source_address_route(source)
+            except Exception:
+                _log.exception("failed to route sendThrough %s", source)
+
         if pins:
             await asyncio.to_thread(remember_public_pins, pins)
 

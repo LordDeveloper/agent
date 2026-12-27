@@ -105,3 +105,34 @@ def test_xray_console_and_routing(client, fake_xray):
 
     restart = http.post("/api/v1/cores/xray/logger/restart", headers=HEADERS)
     assert restart.status_code == 200, restart.text
+
+async def test_restore_xray_config_parts_merges_and_applies_once(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from agent.drivers.xray import XrayDriver
+    from agent.config import AgentSettings
+
+    saved = {
+        "inbounds": [{"tag": "inbound-1", "settings": {"clients": [{"email": "existing"}]}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "exit-a", "protocol": "freedom"}],
+        "routing": {"domainStrategy": "AsIs", "rules": [{"tag": "old"}]},
+    }
+    driver = XrayDriver(AgentSettings(xray_config=str(tmp_path / "config.json")), None, None)
+    apply_config = AsyncMock(return_value={"ok": True})
+    bind_outbounds = AsyncMock()
+    monkeypatch.setattr(driver, "read_config", AsyncMock(return_value=saved))
+    monkeypatch.setattr(driver, "apply_config", apply_config)
+    monkeypatch.setattr(driver, "_ensure_outbound_binds", bind_outbounds)
+    restored = [{"tag": "exit-a", "protocol": "freedom", "sendThrough": "192.0.2.1"},
+                {"tag": "exit-b", "protocol": "blackhole", "settings": {}}]
+
+    result = await driver.restore_config_parts(restored, {"routing": {"rules": [{"tag": "new"}]}, "stats": []})
+
+    assert result == {"ok": True}
+    apply_config.assert_awaited_once()
+    config = apply_config.await_args.args[0]
+    assert config["inbounds"][0]["settings"]["clients"] == [{"email": "existing"}]
+    assert config["outbounds"] == [{"tag": "direct", "protocol": "freedom"}, *restored]
+    assert config["routing"] == {"domainStrategy": "AsIs", "rules": [{"tag": "new"}]}
+    assert config["stats"] == {}
+    bind_outbounds.assert_awaited_once_with(restored)

@@ -302,26 +302,33 @@ async def remember_address(
     runner: Runner | None = None,
 ) -> None:
     """Exempt a local source from MASQUERADE and optionally install its Xray mark."""
+    await remember_addresses([(ip, mark)], preserve_only=preserve_only, runner=runner)
+
+
+async def remember_addresses(
+    sources: list[tuple[str, int]],
+    *,
+    preserve_only: bool = False,
+    runner: Runner | None = None,
+) -> None:
+    """Apply source pins as one update to the shared nftables table."""
     from agent.support.peer_egress import egress_mark, public_exit_ipv4
 
-    address = public_exit_ipv4(ip)
-    if not address:
+    addresses = {address: mark for ip, mark in sources if (address := public_exit_ipv4(ip))}
+    if not addresses:
         return
     async with _locked_state():
         current = await _load_state()
-        existing = next((row for row in current["addresses"] if row["ip"] == address), None)
-        if preserve_only:
-            wanted = existing["mark"] if existing else 0
-        else:
-            wanted = int(mark) if int(mark) > 0 else egress_mark(address)
-        current["addresses"] = [
-            row for row in current["addresses"] if row["ip"] != address
-        ]
-        current["addresses"].append({
-            "ip": address,
-            "mark": wanted,
-            "preserve": preserve_only or bool(existing and existing.get("preserve")),
-        })
+        existing = {row["ip"]: row for row in current["addresses"]}
+        for address, mark in addresses.items():
+            previous = existing.get(address, {})
+            wanted = previous.get("mark", 0) if preserve_only else int(mark) or egress_mark(address)
+            existing[address] = {
+                "ip": address,
+                "mark": wanted if wanted >= 0 else egress_mark(address),
+                "preserve": preserve_only or bool(previous.get("preserve")),
+            }
+        current["addresses"] = list(existing.values())
         await _apply_state(current, runner=runner)
 
 

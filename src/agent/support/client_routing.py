@@ -159,6 +159,10 @@ class ClientRoutingState:
                     latest['applied'] = row['version']
                     self.write(row['key'], latest)
 
+    def complete_many(self, rows: list[dict]) -> None:
+        for row in rows:
+            self.complete(row)
+
 
 def _signal(state: ClientRoutingState) -> None:
     state.root.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -272,31 +276,47 @@ async def apply(driver) -> dict:
         if not pending:
             return {'ok': True}
         outbounds = {row.get('tag'): row for row in config.get('outbounds', []) if isinstance(row, dict)}
-        # Outbound configuration and host egress binding both belong to Agent.
+        # Resolve all outbound intents first, then write each group once.
+        wanted_outbounds = {}
         for row in pending:
-            desired = _desired(row)
-            if desired is None:
-                continue
             outbound = _outbound(row)
-            existing = outbounds.get(outbound['tag'])
-            if not outbound.get('protocol'):
-                if not existing:
-                    raise AgentError('CONFIG_NOT_FOUND', f"Outbound [{outbound['tag']}] not found", 404)
-                outbound = existing
-            if not _contains(existing, outbound):
-                if existing:
-                    await driver.edit_outbounds([outbound])
-                else:
-                    await driver.add_outbounds([outbound])
-                outbounds[outbound['tag']] = outbound
-            else:
-                await driver._ensure_outbound_binds([outbound])
-        for row in pending:
+            if not row.get('deleted') and outbound and outbound.get('protocol'):
+                wanted_outbounds[outbound['tag']] = outbound
             ads = _ads_rule(row)
             if ads and ads['outboundTag'] not in outbounds:
-                outbound = {'tag': ads['outboundTag'], 'protocol': 'blackhole', 'settings': {}}
-                await driver.add_outbounds([outbound])
-                outbounds[outbound['tag']] = outbound
+                wanted_outbounds[ads['outboundTag']] = {
+                    'tag': ads['outboundTag'], 'protocol': 'blackhole', 'settings': {},
+                }
+
+        for row in pending:
+            outbound = _outbound(row)
+            if row.get('deleted') or not outbound or outbound.get('protocol'):
+                continue
+            tag = outbound['tag']
+            if tag not in wanted_outbounds:
+                if tag not in outbounds:
+                    raise AgentError('CONFIG_NOT_FOUND', f"Outbound [{tag}] not found", 404)
+                wanted_outbounds[tag] = outbounds[tag]
+
+        new_outbounds = []
+        edited_outbounds = []
+        unchanged_outbounds = []
+        for tag, outbound in wanted_outbounds.items():
+            existing = outbounds.get(tag)
+            if existing is None:
+                new_outbounds.append(outbound)
+            elif _contains(existing, outbound):
+                unchanged_outbounds.append(outbound)
+            else:
+                edited_outbounds.append(outbound)
+
+        if new_outbounds:
+            await driver.add_outbounds(new_outbounds)
+        if edited_outbounds:
+            await driver.edit_outbounds(edited_outbounds)
+        if unchanged_outbounds:
+            await driver._ensure_outbound_binds(unchanged_outbounds)
+
         owned_tags = {tag for row in pending for tag in (_tag(row), _tag(row) + ':ads')}
         emails = {email for row in pending for email in row.get('emails', [])}
         # Legacy global user groups have no tenant/inbound annotation. Leave an
@@ -357,7 +377,7 @@ async def apply(driver) -> dict:
                 raise AgentError('ROUTING_INCOMPLETE', 'client route was not persisted', 503)
             if not _matches(by_tag.get(_tag(row) + ':ads'), _ads_rule(row)):
                 raise AgentError('ROUTING_INCOMPLETE', 'ads policy was not persisted', 503)
-            await asyncio.to_thread(state.complete, row)
+        await asyncio.to_thread(state.complete_many, pending)
         return {'ok': True}
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
