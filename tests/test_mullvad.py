@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 
@@ -214,6 +215,36 @@ def test_save_settings_propagates_private_key_to_bound_ifaces(tmp_path: Path, mo
     assert parsed["interface"]["PrivateKey"] == new_key
     assert parsed["interface"]["Address"] == "10.64.0.2/32"
 
+
+
+def test_account_edit_applies_to_bound_tunnels_concurrently(tmp_path, monkeypatch):
+    svc = _service(tmp_path)
+    for iface, relay in (("de", RELAYS[0]), ("usa", RELAYS[2])):
+        (svc.config_dir / f"{iface}.conf").write_text(dump_wg_conf({
+            "interface": {"PrivateKey": PRIV, "Address": "10.64.0.2/32", "Table": "off"},
+            "peers": [{"PublicKey": relay["pubkey"], "Endpoint": f'{relay["ipv4_addr_in"]}:51820'}],
+        }), encoding="utf-8")
+    run_sync(svc.refresh_bindings())
+    entered = set()
+    both_entered = asyncio.Event()
+
+    async def sync_iface(iface, _path):
+        entered.add(iface)
+        if len(entered) == 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=1)
+
+    monkeypatch.setattr(svc, "_sync_iface", sync_iface)
+    monkeypatch.setattr(svc, "_iface_up", lambda _iface: True)
+    new_key = "H" * 42 + "A="
+    result = run_sync(svc.manage_account({
+        "action": "edit", "label": "Mullvad", "private_key": new_key, "address": "10.64.0.2/32",
+    }))
+    assert result["propagated"]["failed"] == []
+    assert set(result["propagated"]["updated"]) == {"de", "usa"}
+    for iface in entered:
+        parsed = parse_wg_conf((svc.config_dir / f"{iface}.conf").read_text(encoding="utf-8"))
+        assert parsed["interface"]["PrivateKey"] == new_key
 
 def test_default_mullvad_account_preserves_explicit_tunnel_account(tmp_path: Path, monkeypatch):
     svc = _service(tmp_path)

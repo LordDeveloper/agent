@@ -737,10 +737,11 @@ def cmd_mullvad_service(args: argparse.Namespace) -> int:
             payload = run_sync(service.control_tunnel(iface, action))
         else:
             payload = run_sync(service.control_tunnels(action))
-        _print_json({"success": True, **payload})
+        success = bool(payload.get("ok"))
+        _print_json({"success": success, **payload})
     finally:
         run_sync(runtime.close())
-    return 0
+    return 0 if success else 1
 
 
 def cmd_mullvad_fallback(args: argparse.Namespace) -> int:
@@ -1179,7 +1180,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_mv_service = mullvad_sub.add_parser("service", help="Start/stop/restart Mullvad exit units")
     _env_flag(p_mv_service)
     p_mv_service.add_argument("service_action", choices=["start", "stop", "restart"])
-    p_mv_service.add_argument("--iface", default=None, help="Single iface (default: all bound exits)")
+    mv_targets = p_mv_service.add_mutually_exclusive_group()
+    mv_targets.add_argument("--iface", default=None, help="Control one bound interface")
+    mv_targets.add_argument("--all", action="store_true", help="Control all bound interfaces in parallel (default)")
     p_mv_service.set_defaults(func=cmd_mullvad_service)
 
     p_mv_fallback = mullvad_sub.add_parser("fallback", help="Run relay fallback now")

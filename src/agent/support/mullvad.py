@@ -824,11 +824,29 @@ class MullvadService:
         selection_mode: str | None = None,
         auto_fallback: bool | None = None,
     ) -> dict[str, Any]:
+        async with self._account_lock:
+            return await self._save_settings(
+                private_key=private_key,
+                address=address,
+                relay_metric=relay_metric,
+                relay_mode=relay_mode if relay_mode is not None else selection_mode,
+                auto_fallback=auto_fallback,
+            )
+
+    async def _save_settings(
+        self,
+        *,
+        private_key: str | None,
+        address: str | None,
+        relay_metric: str | None,
+        relay_mode: str | None,
+        auto_fallback: bool | None,
+    ) -> dict[str, Any]:
         current = await self.store.get_doc(CORE, KIND_SETTINGS, SETTINGS_ID) or {}
         key = str(private_key if private_key is not None else current.get("private_key") or "").strip()
         if private_key is not None and not _WG_KEY_RE.match(key):
             raise AgentError("VALIDATION_ERROR", "Invalid WireGuard private key", 422)
-        mode_input = relay_mode if relay_mode is not None else selection_mode
+        mode_input = relay_mode
         if (
             private_key is None
             and address is None
@@ -927,22 +945,23 @@ class MullvadService:
                 "failed_count": 0,
             }
 
-        updated: list[str] = []
-        failed: list[dict[str, str]] = []
-        skipped: list[str] = []
         registry = await self._account_registry()
-        for bind in await self.bindings():
-            iface = normalize_exit_interface(str(bind.get("iface") or ""))
-            if not iface or (targets is not None and iface not in targets):
-                continue
-            if targets is None and (iface in registry["tunnels"] or (not effective and registry["default"])):
-                continue
-            path = conf_path(self.config_dir, iface)
-            if not path.is_file():
-                skipped.append(iface)
-                continue
-            try:
-                account = await self._effective_account(iface) if effective else {}
+        candidates = dict.fromkeys(
+            iface
+            for bind in await self.bindings()
+            if (iface := normalize_exit_interface(str(bind.get("iface") or "")))
+            and (targets is None or iface in targets)
+            and not (targets is None and (iface in registry["tunnels"] or (not effective and registry["default"])))
+        )
+        legacy = await self.store.get_doc(CORE, KIND_SETTINGS, SETTINGS_ID) if effective else None
+
+        async def apply_one(iface: str) -> str:
+            async with self._tunnel_locks.lock(iface):
+                path = conf_path(self.config_dir, iface)
+                if not path.is_file():
+                    return "skipped"
+                account_id = registry["tunnels"].get(iface) or registry["default"]
+                account = (registry["accounts"].get(account_id) if account_id else legacy) or {}
                 next_key = account.get("private_key") if effective else (key if explicit_key else None)
                 next_address = account.get("address") if effective else (addr if explicit_addr else None)
                 if effective and (not next_key or not next_address):
@@ -954,21 +973,32 @@ class MullvadService:
                 if next_address:
                     interface["Address"] = next_address
                 interface.setdefault("Table", "off")
-                if not effective and interface == parsed["interface"]:
-                    skipped.append(iface)
-                    continue
+                changed = interface != parsed["interface"]
+                if changed:
+                    atomic_write_sync(path, dump_wg_conf({**parsed, "interface": interface}), mode=0o600)
                 was_up = self._iface_up(iface)
-                atomic_write_sync(path, dump_wg_conf({**parsed, "interface": interface}), mode=0o600)
                 if (was_up or not effective) and not await self._tunnel_disabled(iface):
                     await maybe_await(self._sync_iface(iface, path))
-                    try:
-                        await self._ensure_persist_unit(iface)
-                    except Exception as exc:
-                        log.warning("mullvad persist after key propagate failed iface=%s: %s", iface, exc)
+                    if not was_up:
+                        await maybe_await(self._ensure_persist_unit(iface))
+                return "updated"
+
+        results = await bounded_gather(
+            [lambda iface=iface: apply_one(iface) for iface in candidates],
+            limit=self.lifecycle_concurrency,
+            return_exceptions=True,
+        )
+        updated: list[str] = []
+        failed: list[dict[str, str]] = []
+        skipped: list[str] = []
+        for iface, result in zip(candidates, results):
+            if isinstance(result, BaseException):
+                log.warning("mullvad propagate account failed iface=%s: %s", iface, result)
+                failed.append({"iface": iface, "error": str(result)})
+            elif result == "updated":
                 updated.append(iface)
-            except Exception as exc:
-                log.warning("mullvad propagate account failed iface=%s: %s", iface, exc)
-                failed.append({"iface": iface, "error": str(exc)})
+            else:
+                skipped.append(iface)
         return {
             "updated": updated,
             "failed": failed,
@@ -1604,18 +1634,19 @@ class MullvadService:
             "message": f"relay fixed on {hostname}" if pin_fixed else f"relay unfixed for {code}",
         }
 
-    async def status(self, *, probe: bool = False) -> dict[str, Any]:
+    async def status(self, *, probe: bool = False, refresh: bool = True) -> dict[str, Any]:
         """Service snapshot for the panel.
 
         Default is lightweight (link + handshake + unit) — full curl egress on every
         tunnel made panel calls hit 504 during auto-update / busy Agent.
         Pass probe=True only when an explicit health check is requested.
         """
-        await self.refresh_bindings()
+        if refresh:
+            await self.refresh_bindings()
 
         async def _row(bind: dict[str, Any]) -> dict[str, Any]:
             iface = str(bind.get("iface") or "")
-            up = bool(iface and self._iface_up(iface))
+            up = bool(iface and self._iface_up(iface) and not await self._tunnel_disabled(iface))
             handshake = await maybe_await(self._latest_handshake(iface)) if up else None
             has_handshake = bool(handshake and int(handshake) > 0)
             ok = False
@@ -1683,18 +1714,16 @@ class MullvadService:
         verb = str(action or "").strip().lower()
         if verb not in {"start", "stop", "restart"}:
             raise AgentError("VALIDATION_ERROR", "action must be start, stop, or restart", 422)
-        wanted = {
-            normalize_exit_interface(str(name or ""))
-            for name in (ifaces or [])
-            if normalize_exit_interface(str(name or ""))
-        }
+        wanted = None if ifaces is None else {normalize_exit_interface(str(name or "")) for name in ifaces}
+        if wanted is not None and (not wanted or None in wanted):
+            raise AgentError("VALIDATION_ERROR", "Provide valid Mullvad interface names", 422)
         targets: list[tuple[str, str]] = []
         seen: set[str] = set()
         for bind in await self.bindings():
             iface = normalize_exit_interface(str(bind.get("iface") or ""))
             if not iface or iface in seen:
                 continue
-            if wanted and iface not in wanted:
+            if wanted is not None and iface not in wanted:
                 continue
             seen.add(iface)
             interface_id = str(bind.get("country_code") or iface)
@@ -1783,7 +1812,7 @@ class MullvadService:
             "ok": ok,
             "iface": name,
             "action": verb,
-            "up": self._iface_up(name),
+            "up": not (verb == "stop" and ok) and self._iface_up(name),
             "unit": unit.get("unit"),
             "unit_active": bool(unit.get("active")),
             "service_state": unit.get("state"),
@@ -1804,8 +1833,7 @@ class MullvadService:
             needle in link_err.lower()
             for needle in ("cannot find device", "does not exist", "not found")
         )
-        unit = await self._unit_status(name)
-        bind = await self._binding_for_iface(name)
+        unit, bind = await gather_independent(self._unit_status(name), self._binding_for_iface(name))
         if not (stop_ok and link_ok):
             detail = stop_err or link_err or f"failed to stop {instance}"
             return self._tunnel_state(name, "stop", unit, bind, ok=False, message=detail) | {
@@ -1822,11 +1850,10 @@ class MullvadService:
             raise AgentError("NOT_FOUND", f"Mullvad conf missing for {name}", 404)
         # Never rewrite PrivateKey here — conf on disk is source of truth for start/restart.
         # Explicit key rotation goes through save_settings → propagate_account only.
-        await self._ensure_persist_unit(name)
+        await self._ensure_persist_unit(name, activate=False)
         await maybe_await(self._sync_iface(name, path))
         start = await self._exec(["systemctl", "start", instance], check=False, timeout=30)
-        unit = await self._unit_status(name)
-        bind = await self._binding_for_iface(name)
+        unit, bind = await gather_independent(self._unit_status(name), self._binding_for_iface(name))
         started = bool(unit.get("active")) or self._iface_up(name)
         if not started and int(getattr(start, "returncode", 1) or 0) != 0:
             detail = self._proc_err(start, f"failed to start {instance}")
@@ -2439,7 +2466,7 @@ class MullvadService:
                 failed.append(iface)
         return {"restored": restored, "persisted": persisted, "failed": failed}
 
-    async def _ensure_persist_unit(self, iface: str) -> dict[str, Any]:
+    async def _ensure_persist_unit(self, iface: str, *, activate: bool = True) -> dict[str, Any]:
         name = normalize_exit_interface(iface)
         if not name:
             return {"ok": False, "skipped": True, "reason": "invalid iface"}
@@ -2479,6 +2506,8 @@ class MullvadService:
         enabled = await self._exec(["systemctl", "is-enabled", instance], check=False, timeout=10)
         if getattr(enabled, "returncode", 1) != 0:
             await self._exec(["systemctl", "enable", instance], check=False, timeout=30)
+        if not activate:
+            return {"ok": True, "unit": instance}
         active = await self._exec(["systemctl", "is-active", instance], check=False, timeout=10)
         started = getattr(active, "returncode", 1) == 0
         if not started:

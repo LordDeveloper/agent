@@ -1793,7 +1793,7 @@ def _show_mullvad_status() -> None:
 
 def _mullvad_service_menu() -> None:
     while True:
-        render_header("Mullvad · Service")
+        render_header("Mullvad · Service (parallel for all interfaces)")
         picked = select(
             [
                 Choice("status", "Refresh status", CYAN, "1"),

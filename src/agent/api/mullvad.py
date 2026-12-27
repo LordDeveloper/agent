@@ -226,9 +226,9 @@ async def mullvad_country_relays(country_code: str, request: Request, ping: bool
 
 
 @router.get("/status")
-async def mullvad_status(request: Request, probe: bool = False):
+async def mullvad_status(request: Request, probe: bool = False, refresh: bool = True):
     try:
-        payload = await _service(request).status(probe=bool(probe))
+        payload = await _service(request).status(probe=probe, refresh=refresh)
     except AgentError as exc:
         raise_agent_error(exc.code, exc.message, exc.status)
     return {"success": True, **payload}
@@ -300,8 +300,10 @@ async def mullvad_tunnel_service(iface: str, body: dict[str, Any], request: Requ
 @router.post("/service")
 async def mullvad_service_bulk(body: dict[str, Any], request: Request):
     try:
-        raw_ifaces = body.get("ifaces") or body.get("interfaces") or []
-        ifaces = [str(item) for item in raw_ifaces] if isinstance(raw_ifaces, list) else None
+        raw_ifaces = body.get("ifaces", body.get("interfaces"))
+        if raw_ifaces is not None and not isinstance(raw_ifaces, list):
+            raise AgentError("VALIDATION_ERROR", "ifaces must be a list", 422)
+        ifaces = [str(item) for item in raw_ifaces] if raw_ifaces is not None else None
         payload = await _service(request).control_tunnels(
             str(body.get("action") or ""),
             ifaces=ifaces,
