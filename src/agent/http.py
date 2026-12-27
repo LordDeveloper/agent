@@ -9,6 +9,7 @@ not read twice, and a client disconnect cancels the handler.
 from __future__ import annotations
 
 import asyncio
+import logging
 import json
 import time
 import uuid
@@ -450,8 +451,17 @@ class AgentHttpMiddleware:
     ) -> None:
         settings = getattr(getattr(scope.get("app"), "state", None), "settings", None)
         slow_ms = float(getattr(settings, "slow_request_log_ms", 0) or 0) if settings is not None else 0.0
+        slow = slow_ms > 0 and elapsed_ms >= slow_ms
+        routine_poll = path in {
+            "/api/v1/stats/clients/traffic/pending",
+            "/api/v1/stats/clients/traffic/pending/ack",
+            "/api/v1/health",
+        }
+        if routine_poll and 200 <= status < 300 and not slow and not log.isEnabledFor(logging.DEBUG):
+            return
+
         runtime_h = RuntimeTrace.header() or "-"
-        level = log.warning if status >= 400 else log.info
+        level = log.warning if status >= 400 else (log.debug if routine_poll and not slow else log.info)
         extra: dict[str, str] = {}
         if protocol_switch_trace:
             extra["protocol_switch_trace"] = protocol_switch_trace
@@ -461,7 +471,7 @@ class AgentHttpMiddleware:
             level(msg, *args, extra=extra)
         else:
             level(msg, *args)
-        if slow_ms > 0 and elapsed_ms >= slow_ms:
+        if slow:
             slow_msg = (
                 "slow_request_detail method=%s path=%s status=%s client=%s "
                 "request_id=%s duration_ms=%.1f runtime=%s"

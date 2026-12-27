@@ -356,14 +356,17 @@ class Store:
             return_sqlite_timing=return_sqlite_timing,
         )
 
-    async def client_scopes(self) -> dict[tuple[str, str], str]:
+    async def client_scopes(self, *, non_default_only: bool = False) -> dict[tuple[str, str], str]:
         from sqlalchemy import select
 
         from agent.auth_scope import DEFAULT_SCOPE
         from agent.database.models.client import Client
 
+        query = select(Client.core_id, Client.id, Client.scope)
+        if non_default_only:
+            query = query.where(Client.scope.not_in((DEFAULT_SCOPE, "")))
         async with self._runtime.reading() as session:
-            rows = (await session.execute(select(Client.core_id, Client.id, Client.scope))).all()
+            rows = (await session.execute(query)).all()
         found: dict[tuple[str, str], str] = {}
         for core_id, client_id, scope in rows:
             found[(str(core_id), str(client_id))] = str(scope or DEFAULT_SCOPE)

@@ -66,6 +66,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         host=host,
         port=port,
         backlog=max(1, int(args.backlog)),
+        access_log=settings.uvicorn_access_log,
         timeout_keep_alive=int(float(args.keep_alive)),
     )
     if args.limit_concurrency is not None:

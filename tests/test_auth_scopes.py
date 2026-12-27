@@ -120,6 +120,10 @@ async def test_each_token_owns_its_interfaces_and_xray_inbounds(store):
         assert scopes[("wireguard", "peer-region")] == created["id"]
         assert scopes[("wireguard", "peer-primary")] == "default"
         assert scopes[("mullvad", "mv-peer")] == "default"
+        non_default_scopes = await store.client_scopes(non_default_only=True)
+        assert non_default_scopes[("wireguard", "peer-region")] == created["id"]
+        assert ("wireguard", "peer-primary") not in non_default_scopes
+        assert ("mullvad", "mv-peer") not in non_default_scopes
 
         set_current_scope("default")
         await store.put_doc("wireguard", "interface", "2", {"id": 2, "name": "hijack"})

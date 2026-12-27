@@ -54,6 +54,8 @@ class TrafficService:
         self._sample_lock = asyncio.Lock()
         self._sample_flight: asyncio.Task | None = None
         self._sample_started_at = 0.0
+        self._rehome_at = 0.0
+        self._rehomed_owners: dict[tuple[str, str], str] = {}
         # One in-flight sample per core. A slow core must not hold the others.
         self._core_flights: dict[str, tuple[asyncio.Task, float]] = {}
 
@@ -286,7 +288,7 @@ class TrafficService:
             billing = set(all_cores)
         cores = [key for key in all_cores if key in billing]
 
-        owners_task = asyncio.create_task(self.store.client_scopes())
+        owners_task = asyncio.create_task(self.store.client_scopes(non_default_only=True))
         snapshot_started = time.monotonic()
         captured = await gather_independent(
             *(self._read_core_usage_snapshot(registry, core_key) for core_key in cores),
@@ -444,13 +446,17 @@ class TrafficService:
         )
         anchor = has_core_counter and await self._needs_core_counter_anchor()
 
-        # The worker has no request token, so current_scope() is "default".
-        # Clients created with an auth token live in that token's scope. One
-        # commit under default hides their queue from the panel that owns them.
-        try:
-            await self.store.rehome_pending_scopes()
-        except Exception:
-            log.exception("traffic pending scope rehome failed")
+        # Repair legacy default-scope rows at startup, ownership changes, and
+        # on a maintenance cadence. Normal samples already go to their owner.
+        if owners and (owners != self._rehomed_owners or time.monotonic() >= self._rehome_at):
+            try:
+                await self.store.rehome_pending_scopes()
+                self._rehomed_owners = owners
+                self._rehome_at = time.monotonic() + 60.0
+            except Exception:
+                log.exception("traffic pending scope rehome failed")
+        elif not owners:
+            self._rehomed_owners = {}
 
         merged_stats = {
             "clients_seen": 0,
@@ -575,7 +581,7 @@ class TrafficService:
         else:
             snapshot, owners = await gather_independent(
                 self._await_usage_snapshot(driver, core_key, reset_xray=reset_xray),
-                self.store.client_scopes(),
+                self.store.client_scopes(non_default_only=True),
             )
         snapshot_ms = int((time.monotonic() - started) * 1000)
         store_started = time.monotonic()

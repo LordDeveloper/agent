@@ -73,6 +73,8 @@ class AgentSettings(BaseSettings):
     enabled_cores: str = "xray"
     log_file: str = ""
     log_level: str = "INFO"
+    # The Agent middleware already emits an access record with request timing.
+    uvicorn_access_log: bool = False
     log_max_bytes: int = 5_000_000
     log_backup_count: int = 5
 
