@@ -219,6 +219,10 @@ class XrayDriver(CoreDriver):
         self._inbound_locks: dict[str, asyncio.Lock] = {}
         self._config_lock = threading.Lock()
         self._config_cache: tuple[str, int, int, dict[str, Any]] | None = None
+        self._usage_identity_cache: tuple[
+            dict[str, Any], tuple[tuple[Any, str, tuple[tuple[str, str], ...]], ...]
+        ] | None = None
+        self._empty_panel_quota_scan: tuple[dict[str, Any], frozenset[str]] | None = None
         # Quota and the traffic worker both used to dump every user's counters.
         # Share one in-flight query and reuse it until the next traffic sample.
         self._usage_gate: asyncio.Lock | None = None
@@ -1113,6 +1117,12 @@ class XrayDriver(CoreDriver):
             config = await self._cached_config()
         except AgentError:
             return []
+        disabled_snapshot = frozenset(disabled_keys) if disabled_keys is not None else None
+        cached_scan = self._empty_panel_quota_scan
+        if disabled_snapshot is not None and cached_scan is not None:
+            if cached_scan[0] is config and cached_scan[1] == disabled_snapshot:
+                return []
+
         rows: list[dict[str, Any]] = []
         for raw in config.get("inbounds") or []:
             if not isinstance(raw, dict) or self._is_api_inbound(raw):
@@ -1133,6 +1143,8 @@ class XrayDriver(CoreDriver):
             inbound = self._shell_from_row(raw)
             inbound["settings"]["clients"] = clients
             rows.append(inbound)
+        if disabled_snapshot is not None:
+            self._empty_panel_quota_scan = (config, disabled_snapshot) if not rows else None
         return rows
 
     async def _inbound_shell(
@@ -3601,6 +3613,8 @@ class XrayDriver(CoreDriver):
     def _invalidate_config_cache(self) -> None:
         with self._config_lock:
             self._config_cache = None
+            self._usage_identity_cache = None
+            self._empty_panel_quota_scan = None
 
     def _shell_from_row(self, row: dict[str, Any]) -> dict[str, Any]:
         """Inbound fields without copying every client object."""
@@ -4360,9 +4374,13 @@ class XrayDriver(CoreDriver):
             return out
         return {key: value for key, value in out.items() if key in allowed}
 
-    async def _usage_identity_rows(self) -> list[tuple[Any, str, list[tuple[str, str]]]]:
+    async def _usage_identity_rows(self) -> tuple[tuple[Any, str, tuple[tuple[str, str], ...]], ...]:
         config = await self._cached_config()
-        rows: list[tuple[Any, str, list[tuple[str, str]]]] = []
+        cached = self._usage_identity_cache
+        if cached is not None and cached[0] is config:
+            return cached[1]
+
+        rows: list[tuple[Any, str, tuple[tuple[str, str], ...]]] = []
         for raw in config.get("inbounds") or []:
             if not isinstance(raw, dict) or self._is_api_inbound(raw):
                 continue
@@ -4378,8 +4396,10 @@ class XrayDriver(CoreDriver):
                 clients.append(
                     (str(client.get("id") or "").strip(), str(client.get("email") or "").strip())
                 )
-            rows.append((inbound_id, tag, clients))
-        return rows
+            rows.append((inbound_id, tag, tuple(clients)))
+        identity_rows = tuple(rows)
+        self._usage_identity_cache = (config, identity_rows)
+        return identity_rows
 
     async def _client_email_aliases(self) -> dict[str, str]:
         alias: dict[str, str] = {}
