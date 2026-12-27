@@ -1467,9 +1467,8 @@ async def _delete_policy_for_host(runner: Runner | None, host: str, cache: _Egre
     cidr = f"{host}/32"
     if cache.has_prohibit(cidr):
         await _mutate_rule(runner, ["rule", "del", "from", cidr, "prohibit"], cache)
-    for known, table in list(cache.lookups):
-        if known == host:
-            await _mutate_rule(runner, ["rule", "del", "from", cidr, "lookup", str(table)], cache)
+    for table in cache.lookup_tables(host):
+        await _mutate_rule(runner, ["rule", "del", "from", cidr, "lookup", str(table)], cache)
 
 
 async def _install_one_egress_rule(runner: Runner | None, row: dict[str, str | int], cache: _EgressCache) -> str:
@@ -1479,9 +1478,8 @@ async def _install_one_egress_rule(runner: Runner | None, row: dict[str, str | i
     pref = rule_pref_for_addr(addr)
     await cache.ensure_rules(runner)
     if action == "prohibit":
-        for known, known_table in list(cache.lookups):
-            if known == addr:
-                await _mutate_rule(runner, ["rule", "del", "from", cidr, "lookup", str(known_table)], cache)
+        for known_table in cache.lookup_tables(addr):
+            await _mutate_rule(runner, ["rule", "del", "from", cidr, "lookup", str(known_table)], cache)
         if not await _has_from_prohibit_rule(runner, cidr=cidr, cache=cache):
             if not await _mutate_rule(
                 runner,
@@ -1509,8 +1507,8 @@ async def _install_one_egress_rule(runner: Runner | None, row: dict[str, str | i
             return "failed"
     if cache.has_prohibit(cidr):
         await _mutate_rule(runner, ["rule", "del", "from", cidr, "prohibit"], cache)
-    for known, known_table in list(cache.lookups):
-        if known == addr and known_table != table:
+    for known_table in cache.lookup_tables(addr):
+        if known_table != table:
             await _mutate_rule(runner, ["rule", "del", "from", cidr, "lookup", str(known_table)], cache)
     return "applied"
 
@@ -1665,8 +1663,8 @@ async def _drop_conflicting_policy(
         pending: list[tuple[str, str, list[str]]] = []
         if action == "lookup" and cache.has_prohibit(cidr):
             pending.append(("policy_prohibit", "prohibit", ["rule", "del", "from", cidr, "prohibit"]))
-        for host, known in list(cache.lookups):
-            if host != addr or known <= 0:
+        for known in cache.lookup_tables(addr):
+            if known <= 0:
                 continue
             if action == "lookup" and known == table:
                 continue
@@ -2097,7 +2095,8 @@ class _EgressCache:
         self.ifaces: dict[str, bool] = {}
         self.rules_loaded = False
         self.rules_failed = False
-        self.lookups: set[tuple[str, int]] = set()
+        self.lookups: dict[str, set[int]] = {}
+        self.sysctls: dict[str, str] = {}
         self.prohibits: set[str] = set()
         # None until a main-table query succeeds. A failure stays None so it is
         # retried and is never stored as an empty route list.
@@ -2121,7 +2120,10 @@ class _EgressCache:
             self.lookups.clear()
             self.prohibits.clear()
             return
-        self.lookups, self.prohibits = parsed
+        lookups, self.prohibits = parsed
+        self.lookups.clear()
+        for host, table in lookups:
+            self.lookups.setdefault(host, set()).add(table)
 
     def invalidate_rules(self) -> None:
         self.rules_loaded = False
@@ -2132,7 +2134,11 @@ class _EgressCache:
     def has_lookup(self, cidr: str, table: int) -> bool:
         if self.rules_failed:
             return False
-        return (_rule_host(cidr), int(table)) in self.lookups
+        return int(table) in self.lookups.get(_rule_host(cidr), ())
+
+    def lookup_tables(self, host: str) -> tuple[int, ...]:
+        # Return a snapshot because deleting a rule updates the same index.
+        return tuple(self.lookups.get(host, ()))
 
     def has_prohibit(self, cidr: str) -> bool:
         if self.rules_failed:
@@ -2152,9 +2158,13 @@ class _EgressCache:
                 self.invalidate_rules()
                 return
             if "del" in args:
-                self.lookups.discard((host, table))
+                tables = self.lookups.get(host)
+                if tables is not None:
+                    tables.discard(table)
+                    if not tables:
+                        self.lookups.pop(host, None)
             else:
-                self.lookups.add((host, table))
+                self.lookups.setdefault(host, set()).add(table)
             return
         if "prohibit" in args:
             if "del" in args:
@@ -2605,15 +2615,21 @@ async def _sysctl_write(
     value: str,
     cache: _EgressCache | None = None,
 ) -> None:
+    if cache is not None and cache.sysctls.get(key) == value:
+        return
     current = _proc_sys_value(key)
-    if current is not None and current == value:
+    if current == value:
+        if cache is not None:
+            cache.sysctls[key] = value
         return
     if not shutil.which("sysctl"):
         return
     if cache is not None:
         cache.counts["sysctl_write"] += 1
     try:
-        await execute(runner, ["sysctl", "-w", f"{key}={value}"], check=False, timeout=5)
+        result = await execute(runner, ["sysctl", "-w", f"{key}={value}"], check=False, timeout=5)
+        if cache is not None and getattr(result, "returncode", 1) == 0:
+            cache.sysctls[key] = value
     except Exception:
         pass
 

@@ -40,8 +40,8 @@ attach_lifecycle(router, core="amnezia", get_driver=get_amnezia)
 
 
 @router.get("/status")
-async def status(amnezia: AmneziaDriver = Depends(get_amnezia)):
-    return await health_payload(amnezia)
+async def status(request: Request, amnezia: AmneziaDriver = Depends(get_amnezia)):
+    return await health_payload(amnezia, request)
 
 
 @router.get("/interfaces")

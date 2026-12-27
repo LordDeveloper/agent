@@ -1104,7 +1104,10 @@ class XrayDriver(CoreDriver):
         await self._overlay_quota(inbounds, include_flags=False)
         return inbounds
 
-    async def _quota_inbounds_from_cache(self) -> list[dict[str, Any]]:
+    async def list_panel_disabled_inbounds(self, disabled_keys: set[str]) -> list[dict[str, Any]]:
+        return await self._quota_inbounds_from_cache(disabled_keys=disabled_keys)
+
+    async def _quota_inbounds_from_cache(self, *, disabled_keys: set[str] | None = None) -> list[dict[str, Any]]:
         """Shallow client copies. A full deepcopy of config.json stalls the loop."""
         try:
             config = await self._cached_config()
@@ -1114,13 +1117,20 @@ class XrayDriver(CoreDriver):
         for raw in config.get("inbounds") or []:
             if not isinstance(raw, dict) or self._is_api_inbound(raw):
                 continue
-            inbound = self._shell_from_row(raw)
             settings = raw.get("settings") if isinstance(raw.get("settings"), dict) else {}
             clients = [
                 dict(client)
                 for client in (settings.get("clients") or settings.get("users") or [])
-                if isinstance(client, dict)
+                if isinstance(client, dict) and (
+                    disabled_keys is None
+                    or not record_is_enabled(client)
+                    or str(client.get("id") or "").strip() in disabled_keys
+                    or str(client.get("email") or "").strip() in disabled_keys
+                )
             ]
+            if disabled_keys is not None and not clients:
+                continue
+            inbound = self._shell_from_row(raw)
             inbound["settings"]["clients"] = clients
             rows.append(inbound)
         return rows

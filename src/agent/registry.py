@@ -37,13 +37,18 @@ class CoreRegistry:
         for key, factory in factories.items():
             self._drivers[key] = factory(settings, audit, store)
 
-    async def list_cores(self) -> list[CoreInfo]:
+    async def core_info(self, driver: CoreDriver) -> CoreInfo:
         async def load():
-            infos = await gather_independent(*(self._info(driver) for driver in self._drivers.values()))
-            return [info for info in infos if isinstance(info, CoreInfo)], []
+            return await self._info(driver), []
 
-        infos, _ = await self._cached_read("core_health", load)
-        return [info.model_copy(deep=True) for info in infos]
+        info, _ = await self._cached_read(f"core_health:{driver.key}", load)
+        return info.model_copy(deep=True)
+
+    def invalidate_core_health(self, key: str) -> None:
+        self._read_cache.pop(f"core_health:{key}", None)
+
+    async def list_cores(self) -> list[CoreInfo]:
+        return await gather_independent(*(self.core_info(driver) for driver in self._drivers.values()))
 
     def has(self, key: str) -> bool:
         resolved = resolve_core_key(key) or ""

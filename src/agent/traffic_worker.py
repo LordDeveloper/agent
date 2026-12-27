@@ -34,7 +34,8 @@ async def traffic_worker_loop(
             try:
                 stats = await traffic.sample_cores_blocking(registry)
                 if stats.get("pending", 0) or stats.get("regressed", 0):
-                    log.info(
+                    report = log.info if stats.get("regressed", 0) else log.debug
+                    report(
                         "traffic sample clients=%s pending=%s initialized=%s regressed=%s",
                         stats.get("clients_seen", 0),
                         stats.get("pending", 0),

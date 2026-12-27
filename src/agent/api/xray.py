@@ -41,8 +41,8 @@ def _client_payload(payload: ClientPayload) -> dict[str, Any]:
 
 
 @router.get("/status")
-async def xray_status(xray: XrayDriver = Depends(get_xray)):
-    payload = await health_payload(xray)
+async def xray_status(request: Request, xray: XrayDriver = Depends(get_xray)):
+    payload = await health_payload(xray, request)
     payload["obj"] = {
         "xray": {
             "state": "running" if payload["running"] else "stop",

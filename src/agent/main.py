@@ -159,7 +159,7 @@ def create_app(env_file: str | None = None) -> FastAPI:
                         "error": {"code": "CONFIG_NOT_FOUND", "message": f"Core [{core_key}] is not enabled"},
                     },
                 )
-            return await health_payload(driver)
+            return await health_payload(driver, request)
 
     for core_key, slug in ROUTE_SLUGS.items():
         _register_public_core_health(core_key, slug)

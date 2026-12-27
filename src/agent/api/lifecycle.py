@@ -11,20 +11,14 @@ from agent.routing import slug_for
 from typing import Any, Callable
 
 
-async def health_payload(driver: Any) -> dict[str, Any]:
-    running = await maybe_await(driver.running())
-    version = await maybe_await(driver.version())
+async def health_payload(driver: Any, request: Request) -> dict[str, Any]:
+    info = await request.app.state.registry.core_info(driver)
     return {
         "success": True,
         "service": "agent",
-        "core": driver.key,
-        "key": driver.key,
-        "slug": slug_for(driver.key),
-        "label": driver.label,
-        "installed": driver.installed(),
-        "running": bool(running),
-        "version": version,
-        "capabilities": list(driver.capabilities()),
+        "core": info.key,
+        "slug": slug_for(info.key),
+        **info.model_dump(exclude={"enabled"}),
     }
 
 
@@ -34,11 +28,11 @@ def get_errors(request: Request) -> CoreErrorLog:
 
 def attach_lifecycle(router: APIRouter, *, core: str, get_driver: Callable) -> None:
     @router.get("/health")
-    async def core_health(driver=Depends(get_driver)):
-        return await health_payload(driver)
+    async def core_health(request: Request, driver=Depends(get_driver)):
+        return await health_payload(driver, request)
 
     @router.post("/install")
-    async def core_install(body: dict[str, Any] | None = Body(default=None)):
+    async def core_install(request: Request, body: dict[str, Any] | None = Body(default=None)):
         payload = body or {}
         token = payload.get("github_token")
         force = bool(payload.get("force"))
@@ -53,26 +47,33 @@ def attach_lifecycle(router: APIRouter, *, core: str, get_driver: Callable) -> N
             )
         except AgentError as exc:
             raise_agent_error(exc.code, exc.message, exc.status)
+        request.app.state.registry.invalidate_core_health(core)
         return {"success": True, "result": result}
 
     @router.post("/enable")
-    async def core_enable(driver=Depends(get_driver)):
+    async def core_enable(request: Request, driver=Depends(get_driver)):
         try:
-            return {"success": True, "result": await maybe_await(driver.enable())}
+            result = await maybe_await(driver.enable())
+            request.app.state.registry.invalidate_core_health(core)
+            return {"success": True, "result": result}
         except AgentError as exc:
             raise_agent_error(exc.code, exc.message, exc.status)
 
     @router.post("/disable")
-    async def core_disable(driver=Depends(get_driver)):
+    async def core_disable(request: Request, driver=Depends(get_driver)):
         try:
-            return {"success": True, "result": await maybe_await(driver.disable())}
+            result = await maybe_await(driver.disable())
+            request.app.state.registry.invalidate_core_health(core)
+            return {"success": True, "result": result}
         except AgentError as exc:
             raise_agent_error(exc.code, exc.message, exc.status)
 
     @router.post("/restart")
-    async def core_restart(driver=Depends(get_driver)):
+    async def core_restart(request: Request, driver=Depends(get_driver)):
         try:
-            return {"success": True, "result": await maybe_await(driver.restart())}
+            result = await maybe_await(driver.restart())
+            request.app.state.registry.invalidate_core_health(core)
+            return {"success": True, "result": result}
         except AgentError as exc:
             raise_agent_error(exc.code, exc.message, exc.status)
 

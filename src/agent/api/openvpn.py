@@ -35,8 +35,8 @@ attach_lifecycle(router, core='openvpn', get_driver=get_openvpn)
 
 
 @router.get('/status')
-async def status(openvpn: OpenVpnDriver = Depends(get_openvpn)):
-    return await health_payload(openvpn)
+async def status(request: Request, openvpn: OpenVpnDriver = Depends(get_openvpn)):
+    return await health_payload(openvpn, request)
 
 
 @router.get('/servers')

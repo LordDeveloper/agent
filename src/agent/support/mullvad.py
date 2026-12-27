@@ -671,6 +671,7 @@ class MullvadService:
         self.persist_script = Path(persist_script) if persist_script else PERSIST_HOLD_SCRIPT
         self.persist_unit_path = Path(persist_unit_path) if persist_unit_path else PERSIST_UNIT_PATH
         self._persist_lock = asyncio.Lock()
+        self._restore_checks: dict[str, tuple[tuple[int, int, int], float]] = {}
         self._account_lock = asyncio.Lock()
         self._tunnel_locks = InterfaceLockRegistry()
         limit, timeout = lifecycle_limits(self)
@@ -2460,26 +2461,43 @@ class MullvadService:
             )
         await self._apply_relay(iface, {"pubkey": pubkey, "ipv4_addr_in": host}, persist=False)
 
-    async def restore_interfaces(self) -> dict[str, Any]:
+    async def restore_interfaces(self, *, check_interval: float = 0) -> dict[str, Any]:
         restored: list[str] = []
         persisted: list[str] = []
         failed: list[str] = []
         for bind in await self.bindings():
             iface = normalize_exit_interface(str(bind.get("iface") or ""))
             if not iface or await self._tunnel_disabled(iface):
+                self._restore_checks.pop(iface, None)
                 continue
             path = conf_path(self.config_dir, iface)
             try:
-                if path.is_file() and not self._iface_up(iface):
+                try:
+                    stat = path.stat()
+                    fingerprint = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                except FileNotFoundError:
+                    fingerprint = None
+                up = self._iface_up(iface)
+                previous = self._restore_checks.get(iface)
+                if (up and fingerprint is not None and previous is not None
+                    and previous[0] == fingerprint and time.monotonic() - previous[1] < check_interval):
+                    continue
+
+                if fingerprint is not None and not up:
                     await maybe_await(self._sync_iface(iface, path))
                     restored.append(iface)
-                elif path.is_file():
+                elif fingerprint is not None:
                     # Address changes only add the new IP. A leftover Mullvad
                     # address stays primary, and Xray's interface bind then
                     # sources traffic from an address the relay drops.
                     await maybe_await(self._assign_tunnel_address(iface, path))
-                if (await self._ensure_persist_unit(iface)).get("ok"):
+                result = await self._ensure_persist_unit(iface)
+                if result.get("ok") and result.get("started") is not False:
                     persisted.append(iface)
+                    if fingerprint is not None and check_interval > 0:
+                        self._restore_checks[iface] = (fingerprint, time.monotonic())
+                else:
+                    self._restore_checks.pop(iface, None)
             except Exception as exc:
                 log.warning("mullvad restore failed iface=%s: %s", iface, exc)
                 failed.append(iface)
@@ -2521,8 +2539,13 @@ class MullvadService:
             return {"ok": False, "skipped": False, "reason": str(exc)}
 
         instance = f"agent-mullvad-wg@{name}.service"
-        await self._exec(["systemctl", "disable", f"wg-quick@{name}.service"], check=False, timeout=30)
-        enabled = await self._exec(["systemctl", "is-enabled", instance], check=False, timeout=10)
+        legacy = f"wg-quick@{name}.service"
+        enabled, legacy_enabled = await gather_independent(
+            self._exec(["systemctl", "is-enabled", instance], check=False, timeout=10),
+            self._exec(["systemctl", "is-enabled", legacy], check=False, timeout=10),
+        )
+        if (getattr(legacy_enabled, "stdout", "") or "").strip() in {"enabled", "enabled-runtime", "linked", "linked-runtime"}:
+            await self._exec(["systemctl", "disable", legacy], check=False, timeout=30)
         if getattr(enabled, "returncode", 1) != 0:
             await self._exec(["systemctl", "enable", instance], check=False, timeout=30)
         if not activate:

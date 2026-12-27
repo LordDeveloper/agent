@@ -36,8 +36,8 @@ attach_lifecycle(router, core="wireguard", get_driver=get_wg)
 
 
 @router.get("/status")
-async def status(wg: WireGuardDriver = Depends(get_wg)):
-    return await health_payload(wg)
+async def status(request: Request, wg: WireGuardDriver = Depends(get_wg)):
+    return await health_payload(wg, request)
 
 
 @router.get("/interfaces")

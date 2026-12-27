@@ -797,14 +797,16 @@ def test_switch_relay_fixed_is_per_node_and_skips_fallback(tmp_path: Path, monke
     assert run_sync(svc.binding_for("de"))["fixed"] is False
 
 
-def test_persist_unit_enables_systemd_watchdog(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("legacy_enabled", [False, True])
+def test_persist_unit_enables_systemd_watchdog(tmp_path: Path, monkeypatch, legacy_enabled):
     commands = []
 
     def runner(args, **_k):
         commands.append(list(args))
         joined = " ".join(args)
         if args[:2] == ["systemctl", "is-enabled"]:
-            return FakeProc(returncode=1, stdout="disabled", stderr="")
+            enabled = legacy_enabled and args[-1].startswith("wg-quick@")
+            return FakeProc(returncode=0 if enabled else 1, stdout="enabled" if enabled else "disabled", stderr="")
         if args[:2] == ["systemctl", "is-active"]:
             return FakeProc(returncode=1, stdout="inactive", stderr="")
         if args[0] == "systemctl":
@@ -826,7 +828,7 @@ def test_persist_unit_enables_systemd_watchdog(tmp_path: Path, monkeypatch):
     assert "Conflicts=wg-quick@%i.service" in unit
     assert ["systemctl", "enable", "agent-mullvad-wg@no.service"] in commands
     assert ["systemctl", "start", "agent-mullvad-wg@no.service"] in commands
-    assert ["systemctl", "disable", "wg-quick@no.service"] in commands
+    assert (["systemctl", "disable", "wg-quick@no.service"] in commands) is legacy_enabled
 
 
 def test_persist_unit_template_points_at_hold_script():
@@ -867,3 +869,31 @@ def test_country_relays_ping_publishes_each_finished_relay(tmp_path: Path):
     assert set(published) == {"de-fra-wg-001", "de-ber-wg-001"}
     assert listed["relays"][0]["hostname"] == "de-ber-wg-001"
     assert listed["relays"][0]["ping_ms"] == 5
+
+async def test_periodic_restore_skips_healthy_unchanged_tunnels(tmp_path, monkeypatch):
+    svc = await asyncio.to_thread(_service, tmp_path)
+    path = svc.config_dir / "de.conf"
+    path.write_text("[Interface]\nAddress = 10.64.0.2/32\n")
+    calls = []
+
+    async def bindings():
+        return [{"iface": "de", "country_code": "de"}]
+
+    async def unit(iface):
+        calls.append(iface)
+        return {"ok": True, "started": True}
+
+    monkeypatch.setattr(svc, "bindings", bindings)
+    monkeypatch.setattr(svc, "_iface_up", lambda _iface: True)
+    monkeypatch.setattr(svc, "_assign_tunnel_address", lambda *_args: None)
+    monkeypatch.setattr(svc, "_ensure_persist_unit", unit)
+    try:
+        for _ in range(10):
+            await svc.restore_interfaces(check_interval=300)
+        assert calls == ["de"]
+
+        path.write_text("[Interface]\nAddress = 10.64.0.215/32\n")
+        await svc.restore_interfaces(check_interval=300)
+        assert calls == ["de", "de"]
+    finally:
+        await svc.store.close()

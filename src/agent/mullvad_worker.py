@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING
 
 from agent.logutil import get_logger
@@ -29,30 +30,20 @@ async def mullvad_worker_loop(
         lifecycle_concurrency=limit, lifecycle_timeout=timeout,
     )
 
-    try:
-        count = await service.refresh_catalog()
-        log.info("mullvad catalog relays=%s", count)
-    except Exception:
-        log.exception("mullvad catalog refresh failed")
-
-    try:
-        await asyncio.wait_for(stop_event.wait(), timeout=5)
-        log.info("mullvad fallback worker stopped")
-        return
-    except asyncio.TimeoutError:
-        pass
+    maintenance_interval = 300.0
+    next_discovery = 0.0
+    next_heal = 0.0
 
     while not stop_event.is_set():
         try:
-            refreshed = False
-            try:
-                await service.refresh_catalog()
-                refreshed = True
-            except Exception:
-                log.exception("mullvad catalog refresh failed")
-            # These methods are async; await repair on the loop directly.
-            # return value is an unawaited coroutine and .get() crashes.
-            restored = await service.restore_interfaces()
+            if time.monotonic() >= next_discovery:
+                try:
+                    await service.refresh_catalog()
+                    next_discovery = time.monotonic() + maintenance_interval
+                except Exception:
+                    log.exception("mullvad catalog refresh failed")
+
+            restored = await service.restore_interfaces(check_interval=maintenance_interval)
             if restored.get("restored") or restored.get("failed"):
                 log.info(
                     "mullvad restore restored=%s failed=%s",
@@ -68,7 +59,7 @@ async def mullvad_worker_loop(
                 log.exception("mullvad auto_fallback flag read failed; skipping automatic switches")
 
             if auto_fallback:
-                result = await service.fallback(refresh=not refreshed)
+                result = await service.fallback(refresh=False)
                 changed = len(result.get("changed") or [])
                 failed = len(result.get("failed") or [])
                 if changed or failed:
@@ -76,24 +67,17 @@ async def mullvad_worker_loop(
             else:
                 log.debug("mullvad auto fallback disabled — restore only")
 
-            # Soft-heal every cycle so a wiped policy-routing state recovers once
-            # exit ifaces are up again. Force only when exits were touched.
+            # Keep periodic recovery for external rule changes; topology changes heal immediately.
             touched = bool(restored.get("restored") or changed)
-            try:
-                repair = await repair_peer_egress(
-                    store,
-                    data_dir=settings.data_dir,
-                    force=touched,
-                )
-                if touched or (repair.get("rules") or 0) == 0:
-                    log.info(
-                        "peer egress heal forced=%s rules=%s ok=%s",
-                        touched,
-                        repair.get("rules"),
-                        repair.get("ok"),
-                    )
-            except Exception:
-                log.exception("peer egress heal after mullvad cycle failed")
+            if touched or time.monotonic() >= next_heal:
+                try:
+                    repair = await repair_peer_egress(store, data_dir=settings.data_dir, force=touched)
+                    if repair.get("ok"):
+                        next_heal = time.monotonic() + maintenance_interval
+                    if touched:
+                        log.info("peer egress healed rules=%s ok=%s", repair.get("rules"), repair.get("ok"))
+                except Exception:
+                    log.exception("peer egress heal after mullvad cycle failed")
         except Exception:
             log.exception("mullvad fallback cycle failed")
 

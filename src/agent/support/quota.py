@@ -182,7 +182,9 @@ async def _disabled_client_index(driver: Any) -> dict[str, dict[str, Any]]:
 
 
 async def _enforce_xray(driver: Any) -> int:
-    if not await maybe_await(driver.running()):
+    enforce_volume = local_volume_quota_enforced()
+    panel_inbounds = getattr(driver, "list_panel_disabled_inbounds", None) if not enforce_volume else None
+    if not callable(panel_inbounds) and not await maybe_await(driver.running()):
         return 0
 
     # The traffic worker already dumped user>>> . A second dump every 10s is
@@ -191,7 +193,7 @@ async def _enforce_xray(driver: Any) -> int:
     traffic_by_id: dict[str, tuple[int, int]] = {}
     # Panel-owned quotas still need disabled credentials removed, but do not
     # need another full traffic dump just to decide enable/disable flags.
-    if local_volume_quota_enforced():
+    if enforce_volume:
         snapshot = None
         cached = getattr(driver, "cached_usage_snapshot", None)
         if callable(cached):
@@ -207,13 +209,13 @@ async def _enforce_xray(driver: Any) -> int:
 
     disabled_index = await _disabled_client_index(driver)
 
-    inbound_rows = getattr(driver, "list_quota_inbounds", None)
-    if callable(inbound_rows):
-        # Parses the whole on-disk client list. On the loop that stalls every
-        # other request once the inbound is large.
-        inbounds = await inbound_rows()
+    if callable(panel_inbounds):
+        inbounds = await panel_inbounds(set(disabled_index))
+        if not inbounds or not await maybe_await(driver.running()):
+            return 0
     else:
-        inbounds = await maybe_await(driver.list_inbounds())
+        inbound_rows = getattr(driver, "list_quota_inbounds", None)
+        inbounds = await inbound_rows() if callable(inbound_rows) else await maybe_await(driver.list_inbounds())
 
     async def handle(inbound: dict[str, Any]) -> int:
         inbound_id = inbound.get("id")

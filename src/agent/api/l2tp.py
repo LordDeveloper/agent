@@ -40,8 +40,8 @@ attach_lifecycle(router, core='l2tp', get_driver=get_l2tp)
 
 
 @router.get('/status')
-async def status(l2tp: L2tpDriver = Depends(get_l2tp)):
-    return await health_payload(l2tp)
+async def status(request: Request, l2tp: L2tpDriver = Depends(get_l2tp)):
+    return await health_payload(l2tp, request)
 
 
 @router.get('/servers')

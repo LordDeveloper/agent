@@ -261,7 +261,7 @@ class TrafficService:
             timing_payload["errors"] = errors
             log.error("traffic snapshot errors %s", json.dumps(errors, sort_keys=True))
         await self.store.set_meta(AGENT_META_CORE, LAST_SAMPLE_TIMING_META_KEY, json.dumps(timing_payload))
-        log.info("traffic sample cycle cycle_ms=%s cores=%s", cycle_ms, json.dumps(core_timings, sort_keys=True))
+        log.debug("traffic sample cycle cycle_ms=%s cores=%s", cycle_ms, core_timings)
         return stats
 
     async def sample_all(self, registry: CoreRegistry) -> dict[str, int]:
@@ -322,7 +322,7 @@ class TrafficService:
                 "total_ms": int(snapshot_ms),
                 "clients": clients,
             }
-            log.info(
+            log.debug(
                 "traffic sample timing core=%s snapshot_ms=%s clients=%s (sqlite merged)",
                 key,
                 snapshot_ms,
@@ -343,7 +343,7 @@ class TrafficService:
             core_timings.update(sqlite_detail)
         cycle_ms = int((time.monotonic() - cycle_started) * 1000)
         if sqlite_detail:
-            log.info(
+            log.debug(
                 "traffic sample timing sqlite_ms=%s cursor_load_ms=%s plan_ms=%s write_ms=%s "
                 "chunk_count=%s cycle_ms=%s clients=%s pending=%s",
                 sqlite_ms,
@@ -356,7 +356,7 @@ class TrafficService:
                 stats.get("pending", 0),
             )
         else:
-            log.info(
+            log.debug(
                 "traffic sample timing sqlite_ms=%s cycle_ms=%s clients=%s pending=%s",
                 sqlite_ms,
                 cycle_ms,
@@ -403,9 +403,9 @@ class TrafficService:
                 cache_hit = getattr(driver, "cached_usage_snapshot", lambda _a: None)(max_age) is not None
             snapshot = await self._await_usage_snapshot(driver, core_key, reset_xray=reset_xray)
             if core_key == "xray" and cache_hit is not None:
-                log.info("traffic sample xray cache=%s", "hit" if cache_hit else "miss")
+                log.debug("traffic sample xray cache=%s", "hit" if cache_hit else "miss")
             if core_key == "xray" and reset_xray:
-                log.info("traffic sample xray reset_stats=on")
+                log.debug("traffic sample xray reset_stats=on")
             snapshot_ms = int((time.monotonic() - started) * 1000)
             return core_key, snapshot, snapshot_ms
         except Exception as exc:
@@ -703,12 +703,11 @@ class TrafficService:
         With split ``agent serve`` + ``agent work``, sampling must stay in the worker only.
         **Never awaits** the sample on GET.
         """
-        age = await self.last_sample_age_ms()
         settings = getattr(registry, "settings", None)
-        schedule_on_get = bool(getattr(settings, "traffic_schedule_sample_on_get", False))
-        stale = max_sample_age_ms <= 0 or age is None or age > max_sample_age_ms
-        if not schedule_on_get:
+        if not getattr(settings, "traffic_schedule_sample_on_get", False):
             return False
+        age = await self.last_sample_age_ms()
+        stale = max_sample_age_ms <= 0 or age is None or age > max_sample_age_ms
         if not stale:
             return False
         self._schedule_sample_all(registry)
