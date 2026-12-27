@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from agent.asyncutil import maybe_await, run_sync
+from agent.asyncutil import gather_independent, maybe_await, run_sync
 
 if TYPE_CHECKING:
     from agent.config import AgentSettings
@@ -77,6 +77,42 @@ async def bootstrap_enabled_cores(
                     logger.error("supervisor interface startup failed core=%s errors=%s", key, report.get("errors"))
         except Exception as exc:
             logger.warning("supervisor core=%s bootstrap failed: %s", key, exc)
+
+
+async def stop_enabled_cores(settings: AgentSettings, registry: CoreRegistry, logger: logging.Logger) -> bool:
+    """Stop managed runtime services without disabling their boot configuration."""
+    from agent.ops import run_cmd
+    from agent.xray_service import XRAY_UNIT
+
+    async def stop_units(*units: str) -> bool:
+        results = await gather_independent(*(
+            run_cmd(["systemctl", "stop", unit], check=False, timeout=60) for unit in units
+        ))
+        return all(result.returncode in {0, 5} for result in results)
+
+    async def stop_core(key: str) -> bool:
+        driver = registry._drivers.get(key)
+        if driver is None:
+            return True
+        try:
+            if key == "xray":
+                ok = await stop_units(XRAY_UNIT)
+            elif key == "l2tp":
+                ok = await stop_units("xl2tpd.service", "strongswan-starter.service", "ipsec.service")
+            elif key == "openvpn":
+                ok = bool((await driver.disable(persist=False)).get("ok"))
+            elif driver.installed():
+                ok = bool((await driver.disable()).get("ok"))
+            else:
+                return True
+        except Exception:
+            logger.exception("supervisor core=%s shutdown failed", key)
+            return False
+        if not ok:
+            logger.error("supervisor core=%s could not stop all runtime services", key)
+        return ok
+
+    return all(await gather_independent(*(stop_core(key) for key in settings.cores())))
 
 
 async def _refresh_boot_egress(settings, registry, logger: logging.Logger) -> None:

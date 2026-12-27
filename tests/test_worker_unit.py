@@ -34,17 +34,15 @@ async def test_restart_installs_a_missing_worker_unit(tmp_path, monkeypatch):
     assert "NotifyAccess=all" in text
     assert ["systemctl", "daemon-reload"] in commands
     assert ["systemctl", "enable", "agent-worker"] in commands
-    assert commands[-2:] == [
-        ["systemctl", "restart", "agent-worker"],
-        ["systemctl", "restart", "agent"],
-    ]
+    assert "PartOf=agent.service" in text
+    assert commands[-1] == ["systemctl", "restart", "agent", "agent-worker"]
     assert result["ok"] is True
     assert result["worker_ok"] is True
     assert result["worker_installed"] is True
 
 
 @pytest.mark.asyncio
-async def test_restart_leaves_an_existing_worker_unit_alone(tmp_path, monkeypatch):
+async def test_restart_upgrades_an_existing_worker_unit_once(tmp_path, monkeypatch):
     worker = tmp_path / "agent-worker.service"
     worker.write_text("existing\n", encoding="utf-8")
     commands: list[list[str]] = []
@@ -59,6 +57,14 @@ async def test_restart_leaves_an_existing_worker_unit_alone(tmp_path, monkeypatc
 
     result = await service_action("restart")
 
-    assert worker.read_text(encoding="utf-8") == "existing\n"
-    assert ["systemctl", "daemon-reload"] not in commands
+    upgraded = worker.read_text(encoding="utf-8")
+    assert upgraded.startswith("existing\n")
+    assert "PartOf=agent.service" in upgraded
+    assert "TimeoutStopSec=180" in upgraded
+    assert commands.count(["systemctl", "daemon-reload"]) == 1
     assert result["worker_installed"] is False
+
+    await service_action("restart")
+
+    assert worker.read_text(encoding="utf-8") == upgraded
+    assert commands.count(["systemctl", "daemon-reload"]) == 1

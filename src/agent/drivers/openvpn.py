@@ -239,7 +239,7 @@ class OpenVpnDriver(CoreDriver):
             'running': await self.running(),
         }
 
-    async def disable(self) -> dict[str, Any]:
+    async def disable(self, *, persist: bool = True) -> dict[str, Any]:
         servers = filter_visible(await self.list_servers(), self.key)
         if not servers:
             return {'enabled': False, 'ok': True, 'units': [], 'summary': {'total': 0, 'successful': 0, 'failed': 0, 'timed_out': 0}}
@@ -247,9 +247,9 @@ class OpenVpnDriver(CoreDriver):
 
         async def worker(_interface_id: str, unit: str, _op: str) -> dict[str, Any]:
             stop = await run(['systemctl', 'stop', unit], check=False, timeout=30)
-            disabled = await run(['systemctl', 'disable', unit], check=False, timeout=30)
+            disabled = await run(['systemctl', 'disable', unit], check=False, timeout=30) if persist else None
             stop_rc = int(getattr(stop, 'returncode', 1) or 0)
-            disable_rc = int(getattr(disabled, 'returncode', 1) or 0)
+            disable_rc = int(getattr(disabled, 'returncode', 0) or 0)
             # systemctl stop/disable return 5 when the unit is not installed.
             ok = stop_rc in {0, 5} and disable_rc in {0, 5}
             detail = ''

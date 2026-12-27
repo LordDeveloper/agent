@@ -39,7 +39,7 @@ async def watch_task_files(settings: AgentSettings, stop: asyncio.Event) -> None
 
 async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None:
     from agent.audit import AuditLog
-    from agent.core_supervisor import bootstrap_enabled_cores
+    from agent.core_supervisor import bootstrap_enabled_cores, stop_enabled_cores
     from agent.db import Store
     from agent.mullvad_worker import mullvad_worker_loop
     from agent.optimization import optimization_reconcile_loop, reconcile_optimization
@@ -70,6 +70,7 @@ async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None
     from agent.systemd_notify import systemd_notify
 
     systemd_notify("READY=1")
+    registry = None
     try:
         migrated = await migrate_client_quota_identity(store)
         if migrated:
@@ -130,9 +131,14 @@ async def serve_background(settings: AgentSettings, stop: asyncio.Event) -> None
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     finally:
-        stop_forwarders(settings)
-        log.info("worker stopping")
-        await store.close()
+        try:
+            stop_forwarders(settings)
+            if stop.is_set() and registry is not None:
+                if not await stop_enabled_cores(settings, registry, log):
+                    raise RuntimeError("One or more managed cores failed to stop")
+        finally:
+            log.info("worker stopping")
+            await store.close()
 
 
 def run_worker(env_file: str | None = None) -> int:

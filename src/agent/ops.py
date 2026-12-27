@@ -461,6 +461,7 @@ def default_worker_unit_text() -> str:
 Description=Netinja node agent background worker
 After=network-online.target
 Wants=network-online.target
+PartOf=agent.service
 
 [Service]
 Type=notify
@@ -469,6 +470,7 @@ Type=notify
 # systemd would wait until TimeoutStartSec.
 NotifyAccess=all
 TimeoutStartSec=600
+TimeoutStopSec=180
 EnvironmentFile=/etc/agent/.env
 WorkingDirectory=/opt/agent
 ExecStart=/opt/agent/bin/agent work
@@ -525,9 +527,19 @@ async def relax_agent_start_post(unit_path: Path | None = None, runner=None) -> 
 async def ensure_worker_unit() -> bool:
     """Write agent-worker.service when an older install only has the API unit."""
     worker = systemd_worker_unit_path()
-    if worker.is_file():
-        return False
     try:
+        if worker.is_file():
+            text = worker.read_text(encoding="utf-8")
+            additions = []
+            if "PartOf=agent.service" not in text.splitlines():
+                additions.append("[Unit]\nPartOf=agent.service\n")
+            if not any(line.startswith("TimeoutStopSec=") for line in text.splitlines()):
+                additions.append("[Service]\nTimeoutStopSec=180\n")
+            if additions:
+                with worker.open("a", encoding="utf-8") as unit:
+                    unit.write("\n" + "\n".join(additions))
+                await run_cmd(["systemctl", "daemon-reload"], check=False)
+            return False
         worker.parent.mkdir(parents=True, exist_ok=True)
         worker.write_text(default_worker_unit_text(), encoding="utf-8")
     except OSError:
@@ -572,8 +584,12 @@ async def service_action(action: str) -> dict:
     if action in {"start", "restart", "enable"}:
         worker_installed = await ensure_worker_unit()
     # The listener must come up even when the worker unit is missing or failing.
-    worker_proc = await run_cmd(["systemctl", action, "agent-worker"], check=False)
-    proc = await run_cmd(["systemctl", action, "agent"], check=False)
+    if action in {"start", "stop", "restart"}:
+        # Put both units in the same transaction so PartOf cannot restart the worker twice.
+        proc = worker_proc = await run_cmd(["systemctl", action, "agent", "agent-worker"], check=False, timeout=900)
+    else:
+        worker_proc = await run_cmd(["systemctl", action, "agent-worker"], check=False)
+        proc = await run_cmd(["systemctl", action, "agent"], check=False)
     return {
         "action": action,
         "ok": proc.returncode == 0,

@@ -110,8 +110,7 @@ install -m 644 "$ROOT/systemd/agent.service" "/etc/systemd/system/${SERVICE_NAME
 systemctl daemon-reload
 systemctl enable agent-worker.service
 systemctl enable "$SERVICE_NAME"
-systemctl restart agent-worker.service
-systemctl restart "$SERVICE_NAME"
+systemctl restart "$SERVICE_NAME" agent-worker.service
 
 install_xray_from_release() {
   local dest="${XRAY_BINARY:-/usr/local/bin/xray}"
