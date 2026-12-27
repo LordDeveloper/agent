@@ -610,6 +610,48 @@ class XrayDriver(CoreDriver):
         )
         return report
 
+    async def prepare_service_reload(self, binary: str) -> int:
+        """Exclude disabled accounts before Xray builds the restored inbounds."""
+        disabled_emails = {
+            email
+            for row in await self.store.list_docs(self.key, _DISABLED_KIND)
+            if isinstance(row, dict) and (email := str(row.get("email") or "").strip())
+        }
+        if not disabled_emails:
+            return 0
+
+        config = await self.read_config()
+        removed: set[tuple[str, str]] = set()
+        for inbound in config.get("inbounds") or []:
+            if not isinstance(inbound, dict) or self._is_api_inbound(inbound):
+                continue
+            tag = str(inbound.get("tag") or "")
+            settings = inbound.get("settings")
+            if not isinstance(settings, dict):
+                continue
+            for field in ("clients", "users"):
+                clients = settings.get(field)
+                if not isinstance(clients, list):
+                    continue
+                kept = []
+                for client in clients:
+                    email = str(client.get("email") or "").strip() if isinstance(client, dict) else ""
+                    if email in disabled_emails:
+                        removed.add((tag, email))
+                    else:
+                        kept.append(client)
+                settings[field] = kept
+
+        if removed:
+            # Empty AEAD client arrays are meaningful. Older HTTP API remove
+            # handlers serialize the last removed client as null instead.
+            await validate_xray_config(binary, config)
+            path = Path(self.settings.xray.config)
+            await aiofs.atomic_write(path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+            self._invalidate_config_cache()
+
+        return len(removed)
+
     async def enforce_disk_clients_on_runtime(
         self,
         *,

@@ -1,10 +1,14 @@
 """Service reload rebuilds missing runtime from stored data."""
 
 import asyncio
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from agent.cli import build_parser
+from agent.config import AgentSettings
 from agent.db import Store
+from agent.drivers.xray import XrayDriver
 from agent.errors import AgentError
 from agent.service_reload import _reload_tunnel_core, _reload_xray, reload_stored_services
 from agent.support.mullvad import MullvadService
@@ -42,6 +46,52 @@ def test_missing_xray_config_is_not_invented(tmp_path):
     assert "missing" in result["error"]
     assert not path.exists()
 
+
+
+async def test_reload_filters_disabled_shadowsocks_users_before_start(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    disabled = {"email": "disabled", "method": "aes-128-gcm", "password": "disabled-password"}
+    active = {"email": "active", "method": "aes-128-gcm", "password": "active-password"}
+    path.write_text(json.dumps({"inbounds": [
+        {"tag": "inbound-1671", "protocol": "shadowsocks", "settings": {
+            "clients": [disabled], "users": [disabled], "network": "tcp,udp",
+        }},
+        {"tag": "inbound-1672", "protocol": "shadowsocks", "settings": {"clients": [disabled, active]}},
+    ]}))
+    store = SimpleNamespace(list_docs=AsyncMock(return_value=[disabled]))
+    driver = XrayDriver(AgentSettings(xray_config=str(path)), None, store)
+    monkeypatch.setattr(driver, "_binary", lambda: "xray")
+    monkeypatch.setattr("agent.xray_service.binary_has_httpapi", lambda _binary: True)
+
+    def check_config(config):
+        first, second = [inbound["settings"] for inbound in config["inbounds"]]
+        assert first["clients"] == first["users"] == []
+        assert "password" not in first
+        assert second["clients"] == [active]
+
+    async def validate(_binary, config):
+        check_config(config)
+
+    async def start(**_kwargs):
+        check_config(json.loads(path.read_text()))
+        return {"started": True}
+
+    async def import_config(config, **_kwargs):
+        check_config(config)
+
+    async def api_call(name, tag):
+        assert name == "list_users", "Reload must not remove disabled users one at a time"
+        return [active] if tag == "inbound-1672" else []
+
+    monkeypatch.setattr("agent.drivers.xray.validate_xray_config", validate)
+    monkeypatch.setattr("agent.xray_service.ensure_xray_running", start)
+    monkeypatch.setattr(driver, "import_config", import_config)
+    monkeypatch.setattr(driver, "_api_call", api_call)
+
+    result = await _reload_xray(driver)
+
+    assert result["ok"] is True
+    assert result["removed_disabled"] == 2
 
 def test_down_tunnel_is_brought_up_and_live_tunnel_is_synced():
     class Driver:

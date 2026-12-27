@@ -150,6 +150,7 @@ async def _reload_xray(driver: Any) -> dict[str, Any]:
             "recovered_from_runtime": recovered,
         }
 
+    removed_before_reload = await driver.prepare_service_reload(binary) if not recovered else 0
     xray = driver.settings.xray
     started = await ensure_xray_running(
         binary=xray.binary,
@@ -175,7 +176,7 @@ async def _reload_xray(driver: Any) -> dict[str, Any]:
         "imported": imported,
         "added_runtime": int(sync_report.get("added_runtime") or 0),
         "removed_extra": int(sync_report.get("removed_extra") or 0),
-        "removed_disabled": int(sync_report.get("removed_disabled") or 0),
+        "removed_disabled": removed_before_reload + int(sync_report.get("removed_disabled") or 0),
     }
     if imported and not sync_ok:
         detail = "; ".join(str(item) for item in (sync_report.get("errors") or [])[:3]).strip()
