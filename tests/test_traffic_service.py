@@ -60,6 +60,27 @@ def test_interval_delta_matches_panel_per_direction_formula():
     assert reg
 
 
+@pytest.mark.parametrize("reset_xray", [False, True])
+def test_sample_plans_cursor_writes_only_for_changed_counters(reset_xray):
+    traffic = TrafficService(None)
+    cursors = {("xray", f"client-{i}"): (100, 25) for i in range(1000)}
+    samples = [
+        {
+            "core": "xray", "label": f"client-{i}", "email": "", "client_id": f"client-{i}",
+            "incoming": (0 if reset_xray else 100) + (10 if i == 999 else 0),
+            "outgoing": 0 if reset_xray else 25,
+        }
+        for i in range(1000)
+    ]
+
+    plan = traffic._plan_sample(samples, cursors, "2026-12-27T00:00:00+00:00", xray_reset_stats=reset_xray)
+
+    assert plan["stats"]["unchanged"] == 999
+    assert plan["client_cursor_upserts"] == [("xray", "client-999", 110, 25)]
+    assert len(plan["chunk_inserts"]) == 1
+    assert plan["chunk_inserts"][0]["incoming"] == 10
+
+
 async def test_traffic_service_tracks_pending_delta(store):
     traffic = TrafficService(store)
     driver = FakeDriver(

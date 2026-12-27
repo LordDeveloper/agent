@@ -772,6 +772,13 @@ class TrafficService:
             current_incoming = int(sample["incoming"])
             current_outgoing = int(sample["outgoing"])
             stats["clients_seen"] += 1
+            canonical_before = sample_cursors.get((core, label))
+            aliases_before = {
+                alias: sample_cursors.get((core, alias))
+                for alias in (email.strip(), protocol_id.strip())
+                if alias and alias != label and alias not in protected
+            }
+            staged_before = len(client_cursor_upserts)
             self._migrate_legacy_sample_cursors(
                 core,
                 label,
@@ -813,6 +820,8 @@ class TrafficService:
                 )
             stats[outcome] = stats.get(outcome, 0) + 1
             current_cursor = sample_cursors.get((core, label))
+            if len(client_cursor_upserts) > staged_before and current_cursor == canonical_before:
+                client_cursor_upserts.pop()
             for alias in (email, protocol_id):
                 alias_text = str(alias or "").strip()
                 if not alias_text or alias_text == label or alias_text in protected:
@@ -822,13 +831,9 @@ class TrafficService:
                 # node_id on the next sample. Otherwise every sample looks like a
                 # counter reset and the whole cumulative total is queued again.
                 if current_cursor is not None:
-                    client_cursor_upserts.append(
-                        (core, alias_text, int(current_cursor[0]), int(current_cursor[1]))
-                    )
-                    sample_cursors[(core, alias_text)] = (
-                        int(current_cursor[0]),
-                        int(current_cursor[1]),
-                    )
+                    if current_cursor != aliases_before.get(alias_text):
+                        client_cursor_upserts.append((core, alias_text, *current_cursor))
+                    sample_cursors[(core, alias_text)] = current_cursor
 
         stats["pending"] = len(chunk_inserts)
         return {

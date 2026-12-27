@@ -357,14 +357,17 @@ class Store:
         )
 
     async def client_scopes(self, *, non_default_only: bool = False) -> dict[tuple[str, str], str]:
-        from sqlalchemy import select
+        from sqlalchemy import literal, select
 
         from agent.auth_scope import DEFAULT_SCOPE
         from agent.database.models.client import Client
 
         query = select(Client.core_id, Client.id, Client.scope)
         if non_default_only:
-            query = query.where(Client.scope.not_in((DEFAULT_SCOPE, "")))
+            # SQLite matches the partial index only when the predicate is literal.
+            query = query.where(Client.scope.not_in((
+                literal(DEFAULT_SCOPE, literal_execute=True), literal("", literal_execute=True),
+            )))
         async with self._runtime.reading() as session:
             rows = (await session.execute(query)).all()
         found: dict[tuple[str, str], str] = {}

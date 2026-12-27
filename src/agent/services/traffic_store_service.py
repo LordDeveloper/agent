@@ -1443,7 +1443,20 @@ class TrafficStoreService:
                 )
             )
         identity_upserts = list(writes.get("identity_upserts") or [])
-        if identity_upserts:
+        if identity_upserts and _sqlite(session):
+            stmt = sqlite_insert(TrafficIdentity)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[TrafficIdentity.scope, TrafficIdentity.core, TrafficIdentity.alias],
+                set_={"canonical_key": stmt.excluded.canonical_key},
+                where=TrafficIdentity.canonical_key != stmt.excluded.canonical_key,
+            )
+            # Last assignment matches the previous identity update order.
+            identities = {(core, alias): key for core, alias, key in identity_upserts}
+            await session.execute(stmt, [
+                {"scope": scope, "core": core, "alias": alias, "canonical_key": key}
+                for (core, alias), key in identities.items()
+            ])
+        elif identity_upserts:
             aliases_by_core: dict[str, set[str]] = defaultdict(set)
             for core, alias, _canonical in identity_upserts:
                 aliases_by_core[str(core)].add(str(alias))
@@ -1515,26 +1528,37 @@ class TrafficStoreService:
         if by_core:
             await session.flush()
 
+        if _sqlite(session):
+            stmt = sqlite_insert(Client)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[Client.core_id, Client.id],
+                set_={"incoming": stmt.excluded.incoming, "outgoing": stmt.excluded.outgoing},
+                where=or_(
+                    Client.incoming.is_distinct_from(stmt.excluded.incoming),
+                    Client.outgoing.is_distinct_from(stmt.excluded.outgoing),
+                ),
+            )
+            values = {
+                (core_name, client_id): {"core_id": core_name, "id": client_id, "scope": scope,
+                                        "incoming": incoming, "outgoing": outgoing}
+                for core_name, rows in by_core.items()
+                for client_id, incoming, outgoing in rows
+            }
+            if values:
+                await session.execute(stmt, list(values.values()))
+            return
+
         existing: set[tuple[str, str]] = set()
         for core_name, rows in by_core.items():
             client_ids = list(dict.fromkeys(item[0] for item in rows))
             for offset in range(0, len(client_ids), 400):
                 batch = client_ids[offset : offset + 400]
-                if _sqlite(session):
-                    result = await session.execute(
-                        text(
-                            "SELECT core_id, id FROM clients INDEXED BY ix_clients_cursor "
-                            "WHERE core_id = :core AND id IN :ids"
-                        ).bindparams(bindparam("ids", expanding=True)),
-                        {"core": core_name, "ids": batch},
+                result = await session.execute(
+                    select(Client.core_id, Client.id).where(
+                        Client.core_id == core_name,
+                        Client.id.in_(batch),
                     )
-                else:
-                    result = await session.execute(
-                        select(Client.core_id, Client.id).where(
-                            Client.core_id == core_name,
-                            Client.id.in_(batch),
-                        )
-                    )
+                )
                 for core_id, client_id in result.all():
                     existing.add((str(core_id), str(client_id)))
 
