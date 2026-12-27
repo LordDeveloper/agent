@@ -1973,7 +1973,7 @@ class MullvadService:
                 latest = await self.binding_for(str(bind.get("country_code") or ""))
                 if latest and latest.get("iface") == iface:
                     bind = latest
-                result = await self._fallback_locked(bind, relays, optimize=optimize, probe_failed=probe_failed)
+                result = await self._fallback_locked(bind, relays, optimize=optimize, probe_failed=probe_failed, automatic=automatic)
                 if automatic and result.get("status") == "changed":
                     try:
                         await self._record_fallback_event(iface, str(bind.get("hostname") or ""), result)
@@ -1988,6 +1988,7 @@ class MullvadService:
         *,
         optimize: bool = False,
         probe_failed: bool = False,
+        automatic: bool = False,
     ) -> dict[str, Any]:
         code = canonical_country_code(str(bind.get("country_code") or ""))
         if code:
@@ -2010,7 +2011,7 @@ class MullvadService:
 
         # Recent handshake = tunnel is exchanging data. Curl egress often flakes under
         # ads/dns/load; switching relays then kills traffic about one worker cycle later.
-        if not probe_failed and not optimize and self._iface_up(iface) and await self._has_recent_handshake(iface, max_age=180):
+        if (automatic or not probe_failed) and not optimize and self._iface_up(iface) and await self._has_recent_handshake(iface, max_age=180):
             return {
                 **presented,
                 "status": "ok",
@@ -2020,6 +2021,24 @@ class MullvadService:
         healthy = self._iface_up(iface) and await maybe_await(self._iface_healthy(iface))
         if healthy and not optimize:
             return {**presented, "status": "ok", "message": "healthy"}
+
+        config = conf_path(self.config_dir, iface)
+        previous_config: str | None = None
+        if automatic:
+            # One failed external probe can be a routing or test endpoint failure.
+            if not self._iface_up(iface):
+                started = await self._start_tunnel(iface)
+                if not started.get("ok"):
+                    return {**presented, "status": "failed", "message": "current tunnel could not start"}
+            await asyncio.sleep(1)
+            if self._iface_up(iface) and (
+                await self._has_recent_handshake(iface)
+                or await maybe_await(self._iface_healthy(iface))
+            ):
+                return {**presented, "status": "ok", "message": "relay recovered on recheck"}
+            if not config.is_file():
+                return {**presented, "status": "failed", "message": "cannot safely switch without existing config"}
+            previous_config = config.read_text(encoding="utf-8")
 
         candidates = active_relays(relays, code)
         tried = {hostname.strip().lower()} if hostname.strip() and not optimize else set()
@@ -2084,10 +2103,20 @@ class MullvadService:
             relay for _, relay in scored
             if str(relay.get("hostname") or "").strip().lower() not in tried
         ]
+        attempted_switch = False
         for relay in shortlist[:attempts]:
             relay_host = str(relay.get("hostname") or "").strip()
             try:
+                attempted_switch = True
                 await self._apply_relay(iface, relay)
+                if automatic:
+                    await self._restart_fallback_tunnel(iface)
+                    await asyncio.sleep(max(1.0, float(self.handshake_wait or 0)))
+                    if not await maybe_await(self._iface_healthy(iface)):
+                        await asyncio.sleep(2)
+                        if not await maybe_await(self._iface_healthy(iface)):
+                            last_error = f"egress still down after restarting {relay_host}"
+                            continue
                 await self._put_binding(
                     country_code=code,
                     iface=iface,
@@ -2107,6 +2136,8 @@ class MullvadService:
                     "status": "changed",
                     "message": f"switched to {relay_host}",
                 }
+                if automatic:
+                    return {**last_changed, "egress_ok": True}
                 wait = float(getattr(self, "handshake_wait", 0) or 0)
                 if wait > 0:
                     await asyncio.sleep(wait)
@@ -2119,15 +2150,25 @@ class MullvadService:
                     relay_host,
                 )
                 last_error = f"egress still down after {relay_host}"
-            except AgentError as exc:
-                last_error = exc.message
+            except Exception as exc:
+                if not automatic and not isinstance(exc, AgentError):
+                    raise
+                last_error = exc.message if isinstance(exc, AgentError) else str(exc)
                 log.warning(
                     "mullvad fallback apply failed country=%s iface=%s hostname=%s: %s",
                     code,
                     iface,
                     relay_host,
-                    exc.message,
+                    last_error,
                 )
+        if previous_config is not None and attempted_switch:
+            try:
+                atomic_write_sync(config, previous_config, mode=0o600)
+                await maybe_await(self._sync_iface(iface, config))
+                await self._restart_fallback_tunnel(iface)
+            except Exception as exc:
+                last_error = f"{last_error}; restore failed: {exc}"
+
         if optimize and healthy:
             previous = next(
                 (row for row in candidates if str(row.get("hostname") or "").strip().lower() == hostname.lower()),
@@ -2144,6 +2185,13 @@ class MullvadService:
         if last_changed is not None:
             return {**last_changed, "message": f"{last_changed['message']} (egress still down)"}
         return {**presented, "status": "failed", "message": last_error}
+
+    async def _restart_fallback_tunnel(self, iface: str) -> None:
+        await self._exec(
+            ["systemctl", "restart", f"agent-mullvad-wg@{iface}.service"],
+            check=True,
+            timeout=30,
+        )
 
     async def _measure_iface_speed(self, iface: str) -> float | None:
         ok, _message, mbps = await curl_speed_mbps(interface=iface, runner=self.runner)
