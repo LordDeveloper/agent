@@ -225,3 +225,29 @@ async def test_delete_verification_timeout_preserves_metadata_and_does_not_read_
         assert await store.get_doc('xray', 'client_quota', PROTO) is not None
     finally:
         await store.close()
+
+
+async def test_vless_renewal_persists_quota_and_routing_without_editing_credentials(tmp_path, monkeypatch):
+    fake = FakeXrayHttpClient()
+    store, driver, _ = await _xray(tmp_path, fake)
+    try:
+        user = {'id': PROTO, 'email': 'one@x', 'flow': 'xtls-rprx-vision'}
+        await driver.add_client(1, user)
+
+        async def edit_must_not_run(*_args, **_kwargs):
+            raise AssertionError('renewal rewrote an unchanged native client')
+
+        monkeypatch.setattr(fake, 'edit_users', edit_must_not_run)
+        updated = await driver.update_client(1, PROTO, {
+            'volume': 12345,
+            'routing': {'outbound': {'tag': 'node-2'}},
+        })
+        assert updated['email'] == 'one@x'
+        assert (await store.get_doc('xray', 'client_quota', PROTO))['volume'] == 12345
+        assert fake.list_users('inbound-1', 'one@x')[0]['flow'] == 'xtls-rprx-vision'
+        from agent.support.client_routing import ClientRoutingState
+
+        route = ClientRoutingState(tmp_path).lookup('default', PROTO)
+        assert route['routing']['outbound']['tag'] == 'node-2'
+    finally:
+        await store.close()

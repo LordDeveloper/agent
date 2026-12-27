@@ -70,7 +70,7 @@ class ClientRoutingState:
             raise ValueError('client routing state must be an object')
         return data
 
-    def write(self, key: str, row: dict) -> None:
+    def write(self, key: str, row: dict, *, sync_directory: bool = True) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = self.root / (key + '.' + uuid.uuid4().hex + '.tmp')
         fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -80,13 +80,17 @@ class ClientRoutingState:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.root / (key + '.json'))
-            directory = os.open(self.root, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            if sync_directory:
+                self._sync_directory()
         finally:
             temporary.unlink(missing_ok=True)
+
+    def _sync_directory(self) -> None:
+        directory = os.open(self.root, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def upsert(self, scope: str, inbound: str, client: dict) -> bool:
         cid = str(client.get('node_id') or client.get('id') or client.get('email') or '')
@@ -107,17 +111,26 @@ class ClientRoutingState:
                 if aliases != old.get('aliases'):
                     old['aliases'] = aliases
                     self.write(key, old)
-                for alias in aliases:
-                    if self.read('alias-' + _hash(scope, alias)).get('key') != key:
-                        self.write('alias-' + _hash(scope, alias), {'key': key})
+                self._ensure_aliases(scope, key, aliases)
                 return old.get('applied') != old['version']
             row = {'key': key, 'scope': scope, 'client_id': cid, 'inbound': inbound, 'aliases': aliases,
                    'email': email, 'emails': emails, 'routing': routing,
                    'deleted': False, 'version': uuid.uuid4().hex}
             self.write(key, row)
-            for alias in aliases:
-                self.write('alias-' + _hash(scope, alias), {'key': key})
+            self._ensure_aliases(scope, key, aliases)
         return True
+
+    def _ensure_aliases(self, scope: str, key: str, aliases: list[str]) -> None:
+        changed = False
+        try:
+            for alias in aliases:
+                alias_key = 'alias-' + _hash(scope, alias)
+                if self.read(alias_key).get('key') != key:
+                    self.write(alias_key, {'key': key}, sync_directory=False)
+                    changed = True
+        finally:
+            if changed:
+                self._sync_directory()
 
     def lookup(self, scope: str, alias: str) -> dict:
         index = self.read('alias-' + _hash(scope, alias))

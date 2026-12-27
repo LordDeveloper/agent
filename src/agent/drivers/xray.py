@@ -2281,9 +2281,14 @@ class XrayDriver(CoreDriver):
             by_email, by_id = self._index_clients(inbound)
             unresolved = self._clients_absent_from_index(clients, by_email, by_id)
             if unresolved:
-                live_email, live_id = await self._lookup_clients_for_batch(tag, unresolved)
+                (live_email, live_id), quota_index = await gather_independent(
+                    self._lookup_clients_for_batch(tag, unresolved),
+                    self._quota_index(),
+                )
                 by_email.update(live_email)
                 by_id.update(live_id)
+            else:
+                quota_index = await self._quota_index()
             # One client update does not need every user's counters.
             # New rows are not in the index, so a create does not query stats.
             if needs_live_baseline and len(clients) <= _SMALL_CLIENT_BATCH:
@@ -2303,7 +2308,6 @@ class XrayDriver(CoreDriver):
             # (email, desired user, panel client, previous xray user)
             uuid_replacements: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
 
-            quota_index = await self._quota_index()
             for raw in clients:
                 if not isinstance(raw, dict):
                     failed += 1
@@ -2404,6 +2408,16 @@ class XrayDriver(CoreDriver):
                         ))
                     elif existing is not None:
                         client["core_persisted"] = True
+                        if protocol == "vless" and len(clients) == 1 and not unresolved and email:
+                            # Renewals and quota changes leave the native VLESS user unchanged.
+                            desired = xray_protocol_user(protocol, native)
+                            if self._same_vless_user(desired, existing):
+                                live_email, live_id = await self._visible_user_index(tag, [email])
+                                live = live_email.get(email)
+                                if live is not None and self._same_vless_user(desired, live):
+                                    applied.append(self._wire_response(client, native, live_email, live_id))
+                                    succeeded += 1
+                                    continue
                         to_edit.append(native)
                         edit_meta.append(client)
                     else:
@@ -2598,6 +2612,15 @@ class XrayDriver(CoreDriver):
             "clients": [panel_client_response(row) for row in applied],
             "routing_status": client_routing_status,
             "ms": elapsed_ms,
+        }
+
+    @staticmethod
+    def _same_vless_user(desired: dict[str, Any], row: dict[str, Any]) -> bool:
+        current = xray_protocol_user("vless", row)
+        # Xray may omit the default level from its live response.
+        current.setdefault("level", 0)
+        return bool(desired.get("id")) and record_is_enabled(row) and current == {
+            "level": 0, **desired,
         }
 
     async def _resolve_remove_wire_email(
