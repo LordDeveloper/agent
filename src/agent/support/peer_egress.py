@@ -2096,7 +2096,6 @@ class _EgressCache:
         self.rules_loaded = False
         self.rules_failed = False
         self.lookups: dict[str, set[int]] = {}
-        self.sysctls: dict[str, str] = {}
         self.prohibits: set[str] = set()
         # None until a main-table query succeeds. A failure stays None so it is
         # retried and is never stored as an empty route list.
@@ -2615,21 +2614,16 @@ async def _sysctl_write(
     value: str,
     cache: _EgressCache | None = None,
 ) -> None:
-    if cache is not None and cache.sysctls.get(key) == value:
-        return
-    current = _proc_sys_value(key)
-    if current == value:
-        if cache is not None:
-            cache.sysctls[key] = value
+    # The kernel value can change during reconciliation, for example when
+    # another service applies sysctl settings or recreates an interface.
+    if _proc_sys_value(key) == value:
         return
     if not shutil.which("sysctl"):
         return
     if cache is not None:
         cache.counts["sysctl_write"] += 1
     try:
-        result = await execute(runner, ["sysctl", "-w", f"{key}={value}"], check=False, timeout=5)
-        if cache is not None and getattr(result, "returncode", 1) == 0:
-            cache.sysctls[key] = value
+        await execute(runner, ["sysctl", "-w", f"{key}={value}"], check=False, timeout=5)
     except Exception:
         pass
 
