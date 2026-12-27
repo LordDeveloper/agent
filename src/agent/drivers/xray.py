@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -218,7 +219,7 @@ class XrayDriver(CoreDriver):
         self._api_client_gate = asyncio.Lock()
         self._inbound_locks: dict[str, asyncio.Lock] = {}
         self._config_lock = threading.Lock()
-        self._config_cache: tuple[str, int, int, dict[str, Any]] | None = None
+        self._config_cache: tuple[str, int, int, int, int, dict[str, Any]] | None = None
         self._usage_identity_cache: tuple[
             dict[str, Any], tuple[tuple[Any, str, tuple[tuple[str, str], ...]], ...]
         ] | None = None
@@ -962,7 +963,6 @@ class XrayDriver(CoreDriver):
         present = False
         users_ghost = False
         for attempt in range(_PERSIST_CONFIRM_ATTEMPTS):
-            self._invalidate_config_cache()
             present, users_ghost = await self._config_contains_clients(tag, native, emails)
             if present:
                 break
@@ -2358,8 +2358,7 @@ class XrayDriver(CoreDriver):
                                 remove_email = str(live_row.get("email") or email).strip()
                             else:
                                 remove_email = await self._live_user_email(tag, cid, email)
-                        prior = await self._find_disabled_client(cid or email)
-                        if existing is None and prior is None and not remove_email:
+                        if existing is None and not remove_email and await self._find_disabled_client(cid or email) is None:
                             # Desired state is "not in Xray". Still persist the quota
                             # document; the response must not claim the core user exists.
                             client["core_persisted"] = False
@@ -2925,7 +2924,11 @@ class XrayDriver(CoreDriver):
         key = str(client_key or "").strip()
         if not key:
             return None
-        for row in await self._disabled_docs():
+        ids = await self.store.find_client_document_ids(self.key, _DISABLED_KIND, [key])
+        for doc_id in ids:
+            row = await self.store.get_doc(self.key, _DISABLED_KIND, doc_id)
+            if not isinstance(row, dict):
+                continue
             cid = str(row.get("id") or "").strip()
             email = str(row.get("email") or "").strip()
             if key == cid or key == email:
@@ -3587,19 +3590,20 @@ class XrayDriver(CoreDriver):
         """Parsed config.json. Callers may read it and must not mutate it."""
         path = Path(self.settings.xray.config)
         path_str = str(path)
-        if not await aiofiles.os.path.isfile(path_str):
-            with self._config_lock:
-                self._config_cache = None
-            raise AgentError("CONFIG_NOT_FOUND", f"Xray config not found: {path}", 404)
         try:
-            stat = await aiofiles.os.stat(path_str)
+            file_stat = await aiofiles.os.stat(path_str)
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise FileNotFoundError(path_str)
+        except FileNotFoundError as exc:
+            self._invalidate_config_cache()
+            raise AgentError("CONFIG_NOT_FOUND", f"Xray config not found: {path}", 404) from exc
         except OSError as exc:
             raise AgentError("VALIDATION_ERROR", f"Invalid Xray config JSON: {exc}", 422) from exc
-        key = (path_str, stat.st_mtime_ns, stat.st_size)
+        key = (path_str, file_stat.st_mtime_ns, file_stat.st_size, file_stat.st_ctime_ns, file_stat.st_ino)
         with self._config_lock:
             cached = self._config_cache
-            if cached is not None and (cached[0], cached[1], cached[2]) == key:
-                return cached[3]
+            if cached is not None and cached[:-1] == key:
+                return cached[-1]
         try:
             raw = await aiofs.read_text(path)
             data = await decode_json(raw)
@@ -3608,7 +3612,7 @@ class XrayDriver(CoreDriver):
         if not isinstance(data, dict):
             raise AgentError("VALIDATION_ERROR", "Xray config must be a JSON object", 422)
         with self._config_lock:
-            self._config_cache = (key[0], key[1], key[2], data)
+            self._config_cache = (*key, data)
         return data
 
     def _invalidate_config_cache(self) -> None:

@@ -55,13 +55,15 @@ class DocumentStore:
         if exists is None:
             session.add(Core(id=core))
 
-    async def put_doc(self, core: str, kind: str, doc_id: str, data: dict[str, Any]) -> None:
+    async def put_doc(
+        self, core: str, kind: str, doc_id: str, data: dict[str, Any], *, member_ids: set[str] | None = None,
+    ) -> None:
         async with self._runtime.writing() as session:
             await self._ensure_core(session, core)
             if kind == "interface":
-                await self._save_interface(session, core, str(doc_id), data)
+                await self._save_interface(session, core, str(doc_id), data, member_ids=member_ids)
             elif kind == "server":
-                await self._save_server(session, core, str(doc_id), data)
+                await self._save_server(session, core, str(doc_id), data, member_ids=member_ids)
             elif kind == QUOTA_KIND:
                 await self._save_quota_doc(session, core, str(doc_id), data)
             elif kind == DISABLED_KIND:
@@ -72,12 +74,15 @@ class DocumentStore:
                 await self._save_artifact(session, core, kind, str(doc_id), data)
             await session.commit()
 
-    async def _save_interface(self, session, core: str, doc_id: str, data: dict[str, Any]) -> None:
+    async def _save_interface(
+        self, session, core: str, doc_id: str, data: dict[str, Any], *, member_ids: set[str] | None = None,
+    ) -> None:
         config, peers = split_interface_document(data)
         iface = await session.get(Interface, (core, doc_id))
         if iface is not None and not row_visible(core, iface.scope):
             return
         if iface is None:
+            member_ids = None
             iface = Interface(
                 core_id=core,
                 id=doc_id,
@@ -100,14 +105,18 @@ class DocumentStore:
             members=peers,
             role="peer",
             scope=str(iface.scope or DEFAULT_SCOPE),
+            member_ids=member_ids,
         )
 
-    async def _save_server(self, session, core: str, doc_id: str, data: dict[str, Any]) -> None:
+    async def _save_server(
+        self, session, core: str, doc_id: str, data: dict[str, Any], *, member_ids: set[str] | None = None,
+    ) -> None:
         config, users = split_server_document(data)
         server = await session.get(Server, (core, doc_id))
         if server is not None and not row_visible(core, server.scope):
             return
         if server is None:
+            member_ids = None
             server = Server(
                 core_id=core,
                 id=doc_id,
@@ -130,6 +139,7 @@ class DocumentStore:
             members=users,
             role="user",
             scope=str(server.scope or DEFAULT_SCOPE),
+            member_ids=member_ids,
         )
 
     async def _sync_parent_members(
@@ -142,6 +152,7 @@ class DocumentStore:
         members: list[dict[str, Any]],
         role: str,
         scope: str,
+        member_ids: set[str] | None = None,
     ) -> None:
         """Update peer/user rows in place.
 
@@ -160,6 +171,14 @@ class DocumentStore:
                 Client.parent_server_core_id == core,
                 Client.parent_server_id == parent_id,
             )
+        if member_ids is not None:
+            if not member_ids:
+                return
+            parent_filter += (Client.id.in_(member_ids),)
+            members = [
+                member for member in members
+                if str(member.get("node_id") or member.get("id") or "").strip() in member_ids
+            ]
         existing = {
             str(item.id): item
             for item in (
@@ -612,15 +631,15 @@ class DocumentStore:
         async with self._runtime.reading() as session:
             for offset in range(0, len(wanted), 200):
                 batch = wanted[offset:offset + 200]
-                aliases = [Client.id.in_(batch), Client.email.in_(batch)]
-                if password_alias and kind == DISABLED_KIND:
-                    aliases.append(Client.meta["password"].as_string().in_(batch))
-                stmt = select(Client.id, Client.scope).where(Client.core_id == core, or_(*aliases))
+                base = select(Client.id, Client.scope).where(Client.core_id == core)
                 if kind == QUOTA_KIND:
-                    stmt = stmt.join(Quota, and_(Quota.core_id == Client.core_id, Quota.client_id == Client.id))
+                    base = base.join(Quota, and_(Quota.core_id == core, Quota.client_id == Client.id))
                 else:
-                    stmt = stmt.where(Client.role == "xray_disabled")
-                for client_id, scope in (await session.execute(stmt)).all():
+                    base = base.where(Client.role == "xray_disabled")
+                branches = [base.where(Client.id.in_(batch)), base.where(Client.email.in_(batch))]
+                if password_alias and kind == DISABLED_KIND:
+                    branches.append(base.where(Client.meta["password"].as_string().in_(batch)))
+                for client_id, scope in (await session.execute(branches[0].union(*branches[1:]))).all():
                     if row_visible(core, scope):
                         found.add(str(client_id))
         return sorted(found)

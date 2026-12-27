@@ -678,7 +678,7 @@ class L2tpDriver(CoreDriver):
         await self._ensure_user_exit_interface(user)
 
         server.setdefault('users', []).append(user)
-        await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
+        await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids={str(user.get('node_id') or user['id'])})
         await self.audit.record('create', f'{self.key}/user/{user.get("id")}')
         touches.append(_UserEgressTouch(user))
         return user, touches
@@ -740,7 +740,7 @@ class L2tpDriver(CoreDriver):
                     clear_disabled_metadata(merged)
                 await self._ensure_user_exit_interface(merged)
                 server['users'][idx] = merged
-                await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
+                await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids={str(merged.get('node_id') or merged['id'])})
                 touches: list[_UserEgressTouch] = []
                 if _egress_fingerprint(merged) != before:
                     touches.append(
@@ -780,7 +780,9 @@ class L2tpDriver(CoreDriver):
             for user in users
             if not _row_matches(user, user_id) and str(user.get('id') or '') != removed_id
         ]
-        await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
+        kept_ids = {str(user.get('node_id') or user.get('id') or '') for user in server['users']}
+        removed_ids = {str(user.get('node_id') or user.get('id') or '') for user in users} - kept_ids
+        await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids=removed_ids)
         return removed
 
     async def _commit_user_runtime(

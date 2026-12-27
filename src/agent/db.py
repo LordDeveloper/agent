@@ -116,8 +116,13 @@ class Store:
     async def save_server_config(self, core: str, doc_id: str, data: dict[str, Any]) -> None:
         await self._documents.save_server_config(core, doc_id, data)
 
-    async def put_doc(self, core: str, kind: str, doc_id: str, data: dict[str, Any]) -> None:
-        await self._documents.put_doc(core, kind, doc_id, data)
+    async def put_doc(
+        self, core: str, kind: str, doc_id: str, data: dict[str, Any], *, member_ids: set[str] | None = None,
+    ) -> None:
+        if member_ids is None:
+            await self._documents.put_doc(core, kind, doc_id, data)
+        else:
+            await self._documents.put_doc(core, kind, doc_id, data, member_ids=member_ids)
 
     async def delete_doc(self, core: str, kind: str, doc_id: str) -> bool:
         return await self._documents.delete_doc(core, kind, doc_id)

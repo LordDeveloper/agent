@@ -1905,6 +1905,7 @@ class WireGuardDriver(CoreDriver):
         drop_keys: list[str] | None = None,
         sync_egress: bool = True,
         hold_lock: bool = True,
+        member_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         if hold_lock:
             current = await self.get_interface(interface_id)
@@ -1915,6 +1916,7 @@ class WireGuardDriver(CoreDriver):
                     drop_keys=drop_keys,
                     sync_egress=sync_egress,
                     hold_lock=False,
+                    member_ids=member_ids,
                 )
         iface = await self.get_interface(interface_id)
         previous = deepcopy(iface)
@@ -1926,7 +1928,7 @@ class WireGuardDriver(CoreDriver):
         _ensure_interface_address(iface, previous_subnet=old_subnet or None)
         bring_up = _interface_needs_recycle(previous, iface)
         stripped = await self._validate_before_apply(iface)
-        await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface)
+        await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface, member_ids=member_ids)
         try:
             await self._apply_live(
                 iface,
@@ -1937,7 +1939,7 @@ class WireGuardDriver(CoreDriver):
                 hold_lock=False,
             )
         except AgentError:
-            await self.store.put_doc(self.key, self._kind, str(previous.get("id")), previous)
+            await self.store.put_doc(self.key, self._kind, str(previous.get("id")), previous, member_ids=member_ids)
             raise
         return iface
 
@@ -1990,7 +1992,9 @@ class WireGuardDriver(CoreDriver):
             _strip_peer_keepalive_fields(peer)
 
         iface.setdefault("peers", []).append(peer)
-        await self.update_interface(interface_id, iface, hold_lock=False)
+        await self.update_interface(
+            interface_id, iface, hold_lock=False, member_ids={str(peer.get("node_id") or peer["id"])},
+        )
         await self.audit.record("create", f"{self.key}/peer/{peer['id']}")
         return peer
 
@@ -2038,6 +2042,7 @@ class WireGuardDriver(CoreDriver):
 
                     clear_disabled_metadata(merged)
                 iface["peers"][idx] = merged
+                member_ids = {str(merged.get("node_id") or merged["id"])}
 
                 # Quota, counters, and labels do not change policy routing.
                 # A WireGuard-only change (keepalive, allowed IPs) still syncconfs
@@ -2045,12 +2050,14 @@ class WireGuardDriver(CoreDriver):
                 needs_wg = _peer_change_needs_wg_apply(before, merged) or subnet_changed
                 needs_route = _peer_routing_changed(before, merged)
                 if needs_wg:
-                    await self.update_interface(interface_id, iface, sync_egress=needs_route, hold_lock=False)
+                    await self.update_interface(
+                        interface_id, iface, sync_egress=needs_route, hold_lock=False, member_ids=member_ids,
+                    )
                 elif needs_route:
-                    await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface)
+                    await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface, member_ids=member_ids)
                     await self._sync_peer_egress()
                 else:
-                    await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface)
+                    await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface, member_ids=member_ids)
                     if "exit_ipv4" in payload or "exit_interface" in payload:
                         await self._sync_peer_egress()
                     else:
@@ -2073,9 +2080,11 @@ class WireGuardDriver(CoreDriver):
         _ensure_address_cursor(iface)
         peers = iface.get("peers", [])
         drop_keys: list[str] = []
+        member_ids: set[str] = set()
         filtered: list[dict[str, Any]] = []
         for peer in peers:
             if str(peer.get("id")) == peer_id or str(peer.get("email")) == peer_id:
+                member_ids.add(str(peer.get("node_id") or peer.get("id") or ""))
                 for key in (peer.get("id"), peer.get("email")):
                     text = str(key or "").strip()
                     if text:
@@ -2085,7 +2094,9 @@ class WireGuardDriver(CoreDriver):
         if len(filtered) == len(peers):
             raise AgentError("CLIENT_NOT_FOUND", f"Peer [{peer_id}] not found", 404)
         iface["peers"] = filtered
-        await self.update_interface(interface_id, iface, drop_keys=drop_keys or None, hold_lock=False)
+        await self.update_interface(
+            interface_id, iface, drop_keys=drop_keys or None, hold_lock=False, member_ids=member_ids,
+        )
         await self.audit.record("delete", f"{self.key}/peer/{peer_id}")
         return True
 

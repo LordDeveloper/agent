@@ -813,7 +813,7 @@ class OpenVpnDriver(CoreDriver):
         if str(server.get('subnet') or '') != subnet_before:
             server['_pending_pool_subnet'] = str(server.get('subnet') or '')
         if staged_server is None:
-            await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
+            await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids={str(user.get('node_id') or user['id'])})
             await self.audit.record('create', f'{self.key}/user/{user.get("id")}')
             if apply:
                 await self._commit_after_user_change(server, subnet_before)
@@ -874,7 +874,7 @@ class OpenVpnDriver(CoreDriver):
                 if str(server.get('subnet') or '') != subnet_before:
                     server['_pending_pool_subnet'] = str(server.get('subnet') or '')
                 if staged_server is None:
-                    await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
+                    await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids={str(merged.get('node_id') or merged['id'])})
                     if apply:
                         await self._commit_after_user_change(server, subnet_before)
                 return merged
@@ -891,7 +891,9 @@ class OpenVpnDriver(CoreDriver):
         if len(filtered) == len(users):
             raise AgentError('CLIENT_NOT_FOUND', f'OpenVPN user [{user_id}] not found', 404)
         server['users'] = filtered
-        await self.store.put_doc(self.key, self._kind, str(server.get('id')), server)
+        kept_ids = {str(user.get('node_id') or user.get('id') or '') for user in server['users']}
+        removed_ids = {str(user.get('node_id') or user.get('id') or '') for user in users} - kept_ids
+        await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids=removed_ids)
         if apply:
             await self._commit_user_runtime(server)
         await self.audit.record('delete', f'{self.key}/user/{user_id}')

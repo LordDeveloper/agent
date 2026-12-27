@@ -532,3 +532,33 @@ async def test_xray_delete_verifies_runtime_and_startup_config_concurrently(tmp_
         assert await asyncio.wait_for(driver.delete_client(1, row["email"]), timeout=2)
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("core", "kind", "members"), [
+    ("wireguard", "interface", "peers"),
+    ("amnezia", "interface", "peers"),
+    ("openvpn", "server", "users"),
+    ("l2tp", "server", "users"),
+])
+async def test_member_delta_only_writes_named_client(tmp_path, core, kind, members):
+    store = Store(tmp_path / "agent.db")
+    await store.open()
+    try:
+        first = {"id": "one", "email": "one@x"}
+        second = {"id": "two", "email": "two@x"}
+        await store.put_doc(core, kind, "1", {"id": "1", members: [first, second]})
+        await store.put_doc(
+            core, kind, "1", {"id": "1", members: [{**first, "is_enabled": False}]},
+            member_ids={"one"},
+        )
+        saved = await store.get_doc(core, kind, "1")
+        by_id = {row["id"]: row for row in saved[members]}
+        assert by_id["one"]["is_enabled"] is False
+        assert by_id["two"]["email"] == "two@x"
+
+        await store.put_doc(core, kind, "1", {"id": "1", members: []}, member_ids={"one"})
+        saved = await store.get_doc(core, kind, "1")
+        assert [row["id"] for row in saved[members]] == ["two"]
+    finally:
+        await store.close()
