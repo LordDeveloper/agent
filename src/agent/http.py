@@ -97,7 +97,7 @@ def empty_stale_body(path: str) -> dict[str, Any]:
     return body
 
 
-def stale_from_cache(cached: dict[str, Any] | None, path: str) -> dict[str, Any]:
+def stale_from_cache(cached: Any, path: str) -> dict[str, Any]:
     if not isinstance(cached, dict):
         return empty_stale_body(path)
     body = dict(cached)
@@ -128,7 +128,7 @@ class AgentHttpMiddleware:
         self.app = app
         self._read_override = read_response_seconds
         self._write_override = write_response_seconds
-        self._cache: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -321,10 +321,9 @@ class AgentHttpMiddleware:
             return 500
         body = b"".join(state.chunks)
         _set_endpoint_action(scope, str(scope.get("method") or "GET"), path)
-        if panel and state.status == 200:
-            parsed = _parse_json(body)
-            if isinstance(parsed, dict):
-                self._remember(cache_key, parsed)
+        if panel and state.status == 200 and body.startswith(b"{"):
+            # The normal response is already serialized. Decode only on timeout.
+            self._remember(cache_key, body)
         if state.status >= 400:
             self._record_error(scope, path, state.status, body)
         self._decorate_start(state.start, request_id)
@@ -342,7 +341,7 @@ class AgentHttpMiddleware:
         request_id: str,
     ) -> int:
         if panel:
-            payload = stale_from_cache(self._cache.get(cache_key), path)
+            payload = stale_from_cache(_parse_json(self._cache.get(cache_key, b"")), path)
             await self._send_json(send, 200, payload, request_id)
             log.warning(
                 "read deadline path=%s request_id=%s stale=%s",
@@ -420,10 +419,8 @@ class AgentHttpMiddleware:
             detail=detail,
         )
 
-    def _remember(self, key: tuple[str, str, str], payload: dict[str, Any]) -> None:
-        stored = dict(payload)
-        stored.pop("stale", None)
-        self._cache[key] = stored
+    def _remember(self, key: tuple[str, str, str], body: bytes) -> None:
+        self._cache[key] = body
         self._cache.move_to_end(key)
         while len(self._cache) > _CACHE_LIMIT:
             self._cache.popitem(last=False)

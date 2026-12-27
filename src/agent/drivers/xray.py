@@ -4181,30 +4181,19 @@ class XrayDriver(CoreDriver):
             quota_index = {}
         user_traffic = dict(user_groups.get("user") or {})
         inbound_traffic = dict(inbound_groups.get("inbound") or {})
-        inbounds = [
-            {
-                "id": inbound_id,
-                "tag": tag,
-                "settings": {"clients": [{"id": cid, "email": email} for cid, email in clients]},
-            }
-            for inbound_id, tag, clients in identity_rows
-        ]
         seen: set[str] = set()
 
         rows: list[InboundUsageModel] = []
-        for inbound in inbounds:
-            tag = str(inbound.get("tag") or "")
-            counters = dict(inbound_traffic.get(tag) or {})
+        for inbound_id, tag, identities in identity_rows:
+            counters = inbound_traffic.get(tag) or {}
             clients: list[ClientUsageModel] = []
-            for client in inbound.get("settings", {}).get("clients", []):
-                cid = str(client.get("id") or "").strip()
-                email = str(client.get("email") or "").strip()
+            for cid, email in identities:
                 # Xray runtime stats are keyed by email. The panel bills by
                 # node_id. The protocol UUID is recorded separately and is not
                 # used as the billing key when a distinct node_id exists.
-                traffic = dict(user_traffic.get(email) or {})
+                traffic = user_traffic.get(email) or {}
                 if not traffic and cid and cid in user_traffic:
-                    traffic = dict(user_traffic.get(cid) or {})
+                    traffic = user_traffic[cid] or {}
                 meta = select_quota_meta(quota_index, protocol_id=cid, email=email)
                 canonical = billing_client_id(meta, protocol_id=cid, email=email)
                 if not canonical:
@@ -4221,12 +4210,12 @@ class XrayDriver(CoreDriver):
                         protocol_id=cid if cid and cid != canonical else None,
                         incoming=int(traffic.get("downlink") or 0),
                         outgoing=int(traffic.get("uplink") or 0),
-                        inbound_id=inbound.get("id"),
+                        inbound_id=inbound_id,
                     )
                 )
             rows.append(
                 InboundUsageModel(
-                    id=inbound.get("id"),
+                    id=inbound_id,
                     tag=tag,
                     incoming=int(counters.get("downlink") or sum(c.incoming for c in clients)),
                     outgoing=int(counters.get("uplink") or sum(c.outgoing for c in clients)),
