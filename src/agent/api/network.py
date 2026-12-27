@@ -104,10 +104,15 @@ async def ads_block_disable():
 async def _run_probe_fallbacks(*, store: Store, settings: Any) -> None:
     """Coalesce concurrent probe failures into one fallback worker (avoid thrash)."""
     global _probe_fallback_running
-    from agent.asyncutil import gather_independent
+    from agent.asyncutil import bounded_gather
+    from agent.support.interface_lifecycle import lifecycle_limits
     from agent.support.mullvad import MullvadService
 
-    service = MullvadService(store, config_dir=settings.wireguard_config_dir)
+    limit, timeout = lifecycle_limits(settings)
+    service = MullvadService(
+        store, config_dir=settings.wireguard_config_dir,
+        lifecycle_concurrency=limit, lifecycle_timeout=timeout,
+    )
     try:
         if not await service.auto_fallback_enabled():
             log.debug("mullvad probe fallback skipped — auto_fallback disabled")
@@ -115,7 +120,10 @@ async def _run_probe_fallbacks(*, store: Store, settings: Any) -> None:
             _probe_fallback_running = False
             return
     except Exception:
-        log.exception("mullvad auto_fallback flag read failed; continuing probe fallback")
+        log.exception("mullvad auto_fallback flag read failed; skipping probe fallback")
+        _probe_fallback_pending.clear()
+        _probe_fallback_running = False
+        return
 
     while True:
         batch = sorted(_probe_fallback_pending)
@@ -124,9 +132,16 @@ async def _run_probe_fallbacks(*, store: Store, settings: Any) -> None:
             _probe_fallback_running = False
             return
 
+        try:
+            relays = await maybe_await(service.fetch())
+            await service.refresh_bindings(relays)
+        except Exception:
+            log.exception("mullvad probe fallback catalog unavailable")
+            continue
+
         async def _one(iface: str) -> None:
             try:
-                result = await maybe_await(service.fallback_iface(iface))
+                result = await maybe_await(service.fallback_iface(iface, relays=relays))
                 if result and result.get("status") == "changed":
                     log.info("mullvad probe fallback iface=%s %s", iface, result.get("message"))
                 elif result and result.get("status") == "failed":
@@ -134,7 +149,7 @@ async def _run_probe_fallbacks(*, store: Store, settings: Any) -> None:
             except Exception:
                 log.exception("mullvad probe fallback failed iface=%s", iface)
 
-        await gather_independent(*(_one(iface) for iface in batch))
+        await bounded_gather([lambda iface=iface: _one(iface) for iface in batch], limit=limit)
 
 
 def _schedule_probe_fallbacks(ifaces: list[str], *, store: Store, settings: Any) -> None:

@@ -455,7 +455,10 @@ async def score_relays(
         ipv4 = str(row.get("ipv4_addr_in") or "").strip()
         ok, latency = (False, None)
         if ipv4:
-            ok, latency = await maybe_await(checker(ipv4, WG_PORT))
+            try:
+                ok, latency = await maybe_await(checker(ipv4, WG_PORT))
+            except (OSError, asyncio.TimeoutError, AgentError):
+                pass
         measured = bool(ok and latency is not None)
         if require_reachable and not measured:
             return None
@@ -983,8 +986,14 @@ class MullvadService:
                         await maybe_await(self._ensure_persist_unit(iface))
                 return "updated"
 
+        async def apply_timed(iface: str) -> str:
+            try:
+                return await asyncio.wait_for(apply_one(iface), timeout=self.lifecycle_timeout)
+            except asyncio.TimeoutError:
+                raise RuntimeError(f"Account update timed out after {self.lifecycle_timeout:g}s") from None
+
         results = await bounded_gather(
-            [lambda iface=iface: apply_one(iface) for iface in candidates],
+            [lambda iface=iface: apply_timed(iface) for iface in candidates],
             limit=self.lifecycle_concurrency,
             return_exceptions=True,
         )
@@ -1063,12 +1072,14 @@ class MullvadService:
         return list(rows), fresh
 
     async def persist_catalog(self, relays: list[dict[str, Any]]) -> None:
-        now = time.time()
         rows = [row for row in relays if isinstance(row, dict)]
-        _CACHE["at"] = now
+        fetched_at = float(_CACHE["at"]) if self.fetch is fetch_relays and rows == _CACHE["rows"] else time.time()
+        if await self.store.get_meta(CORE, CATALOG_AT_KEY, None) == fetched_at:
+            return
+        _CACHE["at"] = fetched_at
         _CACHE["rows"] = rows
-        await self.store.put_doc(CORE, KIND_CATALOG, CATALOG_ID, {"at": now, "rows": rows})
-        await self.store.set_meta(CORE, CATALOG_AT_KEY, now)
+        await self.store.put_doc(CORE, KIND_CATALOG, CATALOG_ID, {"at": fetched_at, "rows": rows})
+        await self.store.set_meta(CORE, CATALOG_AT_KEY, fetched_at)
 
     async def refresh_catalog(self) -> int:
         """Fetch relays, store them, and adopt interfaces. Worker only."""
@@ -1308,14 +1319,15 @@ class MullvadService:
     async def refresh_bindings(self, relays: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         await self._canonicalize_stored_bindings()
         catalog = relays if relays is not None else await maybe_await(self.fetch())
+        bindings = await self.bindings()
         claimed_ifaces = {
             str(row.get("iface") or "").strip()
-            for row in await self.bindings()
+            for row in bindings
             if str(row.get("iface") or "").strip()
         }
         claimed_countries = {
             canonical_country_code(str(row.get("country_code") or ""))
-            for row in await self.bindings()
+            for row in bindings
             if canonical_country_code(str(row.get("country_code") or ""))
         }
 
@@ -1390,12 +1402,13 @@ class MullvadService:
         await self._put_binding(country_code=code, iface=iface, relay=relay, adopted=bool((bind or {}).get("adopted")))
         return self._present_binding(await self.binding_for(code) or {})
 
-    async def fallback_iface(self, iface: str) -> dict[str, Any] | None:
+    async def fallback_iface(self, iface: str, *, relays: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
         name = str(iface or "").strip()
         if not name:
             return None
-        relays = await maybe_await(self.fetch())
-        await self.refresh_bindings(relays)
+        if relays is None:
+            relays = await maybe_await(self.fetch())
+            await self.refresh_bindings(relays)
         for bind in await self.bindings():
             if str(bind.get("iface") or "").strip() == name:
                 return await self._fallback_one(bind, relays)
@@ -1424,9 +1437,10 @@ class MullvadService:
         log.info("mullvad fallback iface=%s country=%s hostname=%s", name, code, hostname or "-")
         return await self._fallback_one(synthesized, relays)
 
-    async def fallback(self, country_code: str | None = None, *, optimize: bool = False) -> dict[str, Any]:
+    async def fallback(self, country_code: str | None = None, *, optimize: bool = False, refresh: bool = True) -> dict[str, Any]:
         relays = await maybe_await(self.fetch())
-        await self.refresh_bindings(relays)
+        if refresh:
+            await self.refresh_bindings(relays)
         targets = await self.bindings()
         if country_code:
             code = require_country_code(country_code)
@@ -1441,8 +1455,16 @@ class MullvadService:
         changed: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
-        results = await gather_independent(
-            *(self._fallback_one(bind, relays, optimize=optimize) for bind in targets)
+        async def check(bind: dict[str, Any]) -> dict[str, Any]:
+            try:
+                return await self._fallback_one(bind, relays, optimize=optimize)
+            except Exception as exc:
+                log.warning("mullvad fallback failed iface=%s: %s", bind.get("iface"), exc)
+                return {**self._present_binding(bind), "status": "failed", "message": str(exc)}
+
+        results = await bounded_gather(
+            [lambda bind=bind: check(bind) for bind in targets],
+            limit=self.lifecycle_concurrency,
         )
         for result in results:
             if not isinstance(result, dict):
@@ -1708,6 +1730,8 @@ class MullvadService:
                 str(row.get("error") or row.get("message") or f"failed to {verb} {name}"),
                 int(row.get("status") or 500),
             )
+        bind = await self._binding_for_iface(name)
+        row["binding"] = self._present_binding(bind) if bind else {"iface": name}
         return row
 
     async def control_tunnels(self, action: str, *, ifaces: list[str] | None = None) -> dict[str, Any]:
@@ -1718,19 +1742,24 @@ class MullvadService:
         if wanted is not None and (not wanted or None in wanted):
             raise AgentError("VALIDATION_ERROR", "Provide valid Mullvad interface names", 422)
         targets: list[tuple[str, str]] = []
-        seen: set[str] = set()
+        bindings = {}
         for bind in await self.bindings():
             iface = normalize_exit_interface(str(bind.get("iface") or ""))
-            if not iface or iface in seen:
+            if not iface or iface in bindings:
                 continue
             if wanted is not None and iface not in wanted:
                 continue
-            seen.add(iface)
+            bindings[iface] = bind
             interface_id = str(bind.get("country_code") or iface)
             targets.append((interface_id, iface))
         if not targets and wanted:
             raise AgentError("NOT_FOUND", "No matching Mullvad tunnels", 404)
-        return await self._run_tunnel_lifecycle(verb, targets)
+        report = await self._run_tunnel_lifecycle(verb, targets)
+        for row in report.get("results", []):
+            iface = row["interface_name"]
+            if iface in bindings:
+                row["binding"] = self._present_binding(bindings[iface])
+        return report
 
     async def _run_tunnel_lifecycle(self, verb: str, targets: list[tuple[str, str]]) -> dict[str, Any]:
         return await run_interface_operations(
@@ -1803,7 +1832,6 @@ class MullvadService:
         name: str,
         verb: str,
         unit: dict[str, Any],
-        bind: dict[str, Any] | None,
         *,
         ok: bool,
         message: str,
@@ -1817,7 +1845,7 @@ class MullvadService:
             "unit_active": bool(unit.get("active")),
             "service_state": unit.get("state"),
             "message": message,
-            "binding": self._present_binding(bind) if bind else {"iface": name},
+            "binding": {"iface": name},
         }
 
     async def _stop_tunnel(self, name: str) -> dict[str, Any]:
@@ -1833,15 +1861,15 @@ class MullvadService:
             needle in link_err.lower()
             for needle in ("cannot find device", "does not exist", "not found")
         )
-        unit, bind = await gather_independent(self._unit_status(name), self._binding_for_iface(name))
+        unit = await self._unit_status(name)
         if not (stop_ok and link_ok):
             detail = stop_err or link_err or f"failed to stop {instance}"
-            return self._tunnel_state(name, "stop", unit, bind, ok=False, message=detail) | {
+            return self._tunnel_state(name, "stop", unit, ok=False, message=detail) | {
                 "error": detail,
                 "code": "EXEC_ERROR",
                 "status": 500,
             }
-        return self._tunnel_state(name, "stop", unit, bind, ok=True, message=f"stopped {name}")
+        return self._tunnel_state(name, "stop", unit, ok=True, message=f"stopped {name}")
 
     async def _start_tunnel(self, name: str) -> dict[str, Any]:
         path = conf_path(self.config_dir, name)
@@ -1853,16 +1881,16 @@ class MullvadService:
         await self._ensure_persist_unit(name, activate=False)
         await maybe_await(self._sync_iface(name, path))
         start = await self._exec(["systemctl", "start", instance], check=False, timeout=30)
-        unit, bind = await gather_independent(self._unit_status(name), self._binding_for_iface(name))
+        unit = await self._unit_status(name)
         started = bool(unit.get("active")) or self._iface_up(name)
         if not started and int(getattr(start, "returncode", 1) or 0) != 0:
             detail = self._proc_err(start, f"failed to start {instance}")
-            return self._tunnel_state(name, "start", unit, bind, ok=False, message=detail) | {
+            return self._tunnel_state(name, "start", unit, ok=False, message=detail) | {
                 "error": detail,
                 "code": "EXEC_ERROR",
                 "status": 500,
             }
-        return self._tunnel_state(name, "start", unit, bind, ok=True, message=f"started {name}")
+        return self._tunnel_state(name, "start", unit, ok=True, message=f"started {name}")
 
     async def _unit_status(self, iface: str) -> dict[str, Any]:
         name = normalize_exit_interface(str(iface or ""))
@@ -1897,6 +1925,19 @@ class MullvadService:
         }
 
     async def _fallback_one(
+        self,
+        bind: dict[str, Any],
+        relays: list[dict[str, Any]],
+        *,
+        optimize: bool = False,
+    ) -> dict[str, Any]:
+        iface = normalize_exit_interface(bind.get("iface"))
+        if not iface:
+            return {**self._present_binding(bind), "status": "failed", "message": "missing iface"}
+        async with self._tunnel_locks.lock(iface):
+            return await self._fallback_locked(bind, relays, optimize=optimize)
+
+    async def _fallback_locked(
         self,
         bind: dict[str, Any],
         relays: list[dict[str, Any]],
@@ -1953,8 +1994,10 @@ class MullvadService:
                 tried=tried,
             )
 
+        scored = await score_relays(
+            candidates, exclude_hostnames=tried, probe=self.probe, prefer_measured=False,
+        )
         if optimize and healthy:
-            scored = await score_relays(candidates, probe=self.probe, prefer_measured=True, metric=RELAY_METRIC_PING)
             if not scored:
                 return {**presented, "status": "ok", "message": "healthy"}
             best_score, best = scored[0]
@@ -1992,23 +2035,11 @@ class MullvadService:
             optimize,
             metric,
         )
-        for _ in range(attempts):
-            relay = await pick_best_relay(
-                candidates,
-                exclude_hostnames=tried,
-                probe=self.probe,
-                prefer_measured=True,
-                metric=RELAY_METRIC_PING,
-            )
-            if relay is None:
-                log.warning(
-                    "mullvad fallback no candidate left country=%s iface=%s tried=%s catalog=%s",
-                    code,
-                    iface,
-                    ",".join(sorted(tried)) or "-",
-                    len(candidates),
-                )
-                break
+        shortlist = [
+            relay for _, relay in scored
+            if str(relay.get("hostname") or "").strip().lower() not in tried
+        ]
+        for relay in shortlist[:attempts]:
             relay_host = str(relay.get("hostname") or "").strip()
             try:
                 await self._apply_relay(iface, relay)
@@ -2052,12 +2083,21 @@ class MullvadService:
                     relay_host,
                     exc.message,
                 )
-            if relay_host:
-                tried.add(relay_host.lower())
+        if optimize and healthy:
+            previous = next(
+                (row for row in candidates if str(row.get("hostname") or "").strip().lower() == hostname.lower()),
+                None,
+            )
+            if previous is not None and shortlist:
+                try:
+                    await self._apply_relay(iface, previous)
+                    await self.store.put_doc(CORE, KIND_LOCATION, code, bind)
+                    return {**presented, "status": "failed", "message": last_error}
+                except AgentError as exc:
+                    return {**presented, "status": "failed", "message": f"{last_error}; restore failed: {exc.message}"}
 
         if last_changed is not None:
-            last_changed["message"] = f"{last_changed['message']} (egress still down)"
-            return last_changed
+            return {**last_changed, "message": f"{last_changed['message']} (egress still down)"}
         return {**presented, "status": "failed", "message": last_error}
 
     async def _measure_iface_speed(self, iface: str) -> float | None:
@@ -2111,20 +2151,17 @@ class MullvadService:
         current_mbps: float | None = None
         last_error = "speed probe failed"
         applied_host = hostname
+        current_relay = next(
+            (row for row in candidates if str(row.get("hostname") or "").strip().lower() == hostname.lower()),
+            None,
+        )
 
         # Measure current first without switching when already healthy.
         if healthy and hostname:
             current_mbps = await self._measure_iface_speed(iface)
             if current_mbps is not None:
                 best_mbps = current_mbps
-                best_relay = next(
-                    (
-                        row
-                        for row in candidates
-                        if str(row.get("hostname") or "").strip().lower() == hostname.lower()
-                    ),
-                    None,
-                )
+                best_relay = current_relay
                 log.info(
                     "mullvad speed current iface=%s hostname=%s mbps=%s",
                     iface,
@@ -2141,8 +2178,8 @@ class MullvadService:
             if healthy and relay_host.lower() == hostname.lower():
                 continue
             try:
-                await self._apply_relay(iface, relay)
                 applied_host = relay_host
+                await self._apply_relay(iface, relay)
                 await self._put_binding(
                     country_code=code,
                     iface=iface,
@@ -2159,10 +2196,6 @@ class MullvadService:
                 wait = float(getattr(self, "handshake_wait", 0) or 0)
                 if wait > 0:
                     await asyncio.sleep(wait)
-                if not await maybe_await(self._iface_healthy(iface)):
-                    last_error = f"egress still down after {relay_host}"
-                    tried.add(relay_host.lower())
-                    continue
                 mbps = await self._measure_iface_speed(iface)
                 if mbps is None:
                     last_error = f"curl speed failed on {relay_host}"
@@ -2188,63 +2221,20 @@ class MullvadService:
                 )
                 tried.add(relay_host.lower())
 
+        no_measurement = best_relay is None
+        if no_measurement and healthy:
+            best_relay = current_relay
         if best_relay is None:
             return {**presented, "status": "failed", "message": last_error}
 
-        best_host = str(best_relay.get("hostname") or "").strip()
-        # Within ~10% of current measured speed, keep current.
         if (
-            optimize
-            and healthy
-            and current_mbps is not None
-            and best_host.lower() == hostname.lower()
-        ):
-            return {
-                **presented,
-                "status": "ok",
-                "message": f"already best by curl speed ({current_mbps} Mbps)",
-            }
-        if (
-            optimize
-            and healthy
-            and current_mbps is not None
-            and best_mbps > 0
+            optimize and healthy and current_relay is not None and current_mbps is not None
             and (best_mbps - current_mbps) < max(0.5, current_mbps * 0.1)
-            and hostname
         ):
-            current_relay = next(
-                (
-                    row
-                    for row in candidates
-                    if str(row.get("hostname") or "").strip().lower() == hostname.lower()
-                ),
-                None,
-            )
-            if current_relay is not None and applied_host.lower() != hostname.lower():
-                try:
-                    await self._apply_relay(iface, current_relay)
-                    await self._put_binding(
-                        country_code=code,
-                        iface=iface,
-                        relay=current_relay,
-                        adopted=bool(bind.get("adopted")),
-                        extra={
-                            "last_error": "",
-                            "manual_switch": False,
-                            "fixed": False,
-                            "pinned": False,
-                        },
-                    )
-                except AgentError:
-                    pass
-            return {
-                **presented,
-                "status": "ok",
-                "message": (
-                    f"current relay within speed margin ({current_mbps}Mbps vs {best_mbps}Mbps)"
-                ),
-            }
+            best_relay = current_relay
+            best_mbps = current_mbps
 
+        best_host = str(best_relay.get("hostname") or "").strip()
         if applied_host.lower() != best_host.lower():
             try:
                 await self._apply_relay(iface, best_relay)
@@ -2264,6 +2254,8 @@ class MullvadService:
             except AgentError as exc:
                 return {**presented, "status": "failed", "message": exc.message}
 
+        if no_measurement:
+            return {**presented, "status": "failed", "message": last_error}
         if best_host.lower() == hostname.lower():
             return {
                 **self._present_binding(await self.binding_for(code) or bind),

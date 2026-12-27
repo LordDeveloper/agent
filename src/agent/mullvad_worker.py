@@ -4,6 +4,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from agent.logutil import get_logger
+from agent.support.interface_lifecycle import lifecycle_limits
 from agent.support.mullvad import MullvadService
 from agent.support.peer_egress import repair_peer_egress
 
@@ -22,7 +23,11 @@ async def mullvad_worker_loop(
     # Default 90s: the previous 30s cycle thrashed exits (probe flake → relay switch → no data).
     interval = max(60.0, float(getattr(settings, "mullvad_fallback_interval", 90.0) or 0))
     log.info("mullvad fallback worker started interval=%ss", interval)
-    service = MullvadService(store, config_dir=settings.wireguard_config_dir)
+    limit, timeout = lifecycle_limits(settings)
+    service = MullvadService(
+        store, config_dir=settings.wireguard_config_dir,
+        lifecycle_concurrency=limit, lifecycle_timeout=timeout,
+    )
 
     try:
         count = await service.refresh_catalog()
@@ -39,8 +44,10 @@ async def mullvad_worker_loop(
 
     while not stop_event.is_set():
         try:
+            refreshed = False
             try:
                 await service.refresh_catalog()
+                refreshed = True
             except Exception:
                 log.exception("mullvad catalog refresh failed")
             # These methods are async; await repair on the loop directly.
@@ -54,14 +61,14 @@ async def mullvad_worker_loop(
                 )
 
             changed = 0
-            auto_fallback = True
+            auto_fallback = False
             try:
                 auto_fallback = bool(await service.auto_fallback_enabled())
             except Exception:
-                log.exception("mullvad auto_fallback flag read failed; assuming enabled")
+                log.exception("mullvad auto_fallback flag read failed; skipping automatic switches")
 
             if auto_fallback:
-                result = await service.fallback()
+                result = await service.fallback(refresh=not refreshed)
                 changed = len(result.get("changed") or [])
                 failed = len(result.get("failed") or [])
                 if changed or failed:

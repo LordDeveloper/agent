@@ -2,6 +2,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from agent.asyncutil import run_sync
 from agent.errors import AgentError
 from types import SimpleNamespace
@@ -334,7 +336,8 @@ def test_normalize_tunnel_address_accepts_dual_stack():
     assert "10.64.0.2/32" in normalize_tunnel_address("10.64.0.2/32,fc00::2/128")
 
 
-def test_fallback_by_speed_uses_curl_interface(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("candidate_faster", [True, False])
+def test_fallback_by_speed_uses_curl_interface(tmp_path: Path, monkeypatch, candidate_faster):
     measured: list[str] = []
 
     def runner(args, **_k):
@@ -351,7 +354,7 @@ def test_fallback_by_speed_uses_curl_interface(tmp_path: Path, monkeypatch):
             # Faster download on Berlin endpoint path after switch; encode via speed_download bytes/s
             # de-ber is applied second in shortlist when current is fra — give higher speed when
             # Endpoint would be 2.2.2.2; we approximate by call count.
-            speed = "2500000" if len(measured) >= 2 else "500000"
+            speed = "2500000" if (len(measured) >= 2) == candidate_faster else "500000"
             return FakeProc(returncode=0, stdout=f"200 {speed}", stderr="")
         return FakeProc(returncode=1, stdout="", stderr="unexpected " + joined)
 
@@ -374,7 +377,12 @@ def test_fallback_by_speed_uses_curl_interface(tmp_path: Path, monkeypatch):
     result = run_sync(svc.fallback(country_code="de", optimize=True))
     assert measured
     assert all(name == "de" for name in measured)
-    assert result["changed"] or result["skipped"]
+    if candidate_faster:
+        assert result["changed"]
+        assert "Endpoint = 2.2.2.2:51820" in path.read_text()
+    else:
+        assert result["skipped"]
+        assert "Endpoint = 1.1.1.1:51820" in path.read_text()
 
 
 def test_pick_best_relay_uses_catalog_when_tcp_closed():
