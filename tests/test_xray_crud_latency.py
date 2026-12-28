@@ -251,3 +251,26 @@ async def test_vless_renewal_persists_quota_and_routing_without_editing_credenti
         assert route['routing']['outbound']['tag'] == 'node-2'
     finally:
         await store.close()
+
+
+async def test_activation_does_not_wait_for_optional_lookup_before_add(tmp_path, monkeypatch):
+    fake = FakeXrayHttpClient()
+    store, driver, _ = await _xray(tmp_path, fake)
+    try:
+        user = {'id': PROTO, 'email': 'one@x'}
+        await driver.add_client(1, user)
+        await driver.update_client(1, PROTO, {'is_enabled': False})
+        original = fake.list_users
+
+        async def users(tag, email=None):
+            rows = original(tag, email)
+            if not rows:
+                await asyncio.sleep(30)
+            return rows
+
+        monkeypatch.setattr(fake, 'list_users', users)
+        result = await asyncio.wait_for(driver.update_client(1, PROTO, {**user, 'is_enabled': True}), 4)
+        assert result['email'] == 'one@x'
+        assert original('inbound-1', 'one@x')[0]['id'] == PROTO
+    finally:
+        await store.close()

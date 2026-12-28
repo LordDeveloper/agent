@@ -1937,6 +1937,7 @@ class WireGuardDriver(CoreDriver):
                 drop_keys=drop_keys,
                 sync_egress=sync_egress,
                 hold_lock=False,
+                peer_delta=self._single_peer_delta(previous, iface, member_ids) if not bring_up else None,
             )
         except AgentError:
             await self.store.put_doc(self.key, self._kind, str(previous.get("id")), previous, member_ids=member_ids)
@@ -2399,7 +2400,10 @@ class WireGuardDriver(CoreDriver):
             wg_apply = True
         bring_up = _interface_needs_recycle(previous, iface)
         stripped = await self._validate_before_apply(iface) if wg_apply else None
-        await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface)
+        changed_ids = {str(peer.get("node_id") or peer["id"]) for peer in applied}
+        peer_delta = self._single_peer_delta(previous, iface, changed_ids) if wg_apply and not bring_up else None
+        member_ids = changed_ids if peer_delta is not None else None
+        await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface, member_ids=member_ids)
         try:
             if wg_apply:
                 await self._apply_live(
@@ -2408,13 +2412,14 @@ class WireGuardDriver(CoreDriver):
                     stripped=stripped,
                     sync_egress=routing,
                     hold_lock=False,
+                    peer_delta=peer_delta,
                 )
             elif routing:
                 await self._sync_peer_egress()
             elif any("exit_ipv4" in raw or "exit_interface" in raw for raw in peers if isinstance(raw, dict)):
                 await self._sync_peer_egress()
         except AgentError:
-            await self.store.put_doc(self.key, self._kind, str(previous.get("id")), previous)
+            await self.store.put_doc(self.key, self._kind, str(previous.get("id")), previous, member_ids=member_ids)
             raise
 
         await self.audit.record(
@@ -2469,6 +2474,7 @@ class WireGuardDriver(CoreDriver):
 
         filtered: list[dict[str, Any]] = []
         drop_keys: list[str] = []
+        changed_ids: set[str] = set()
         for peer in iface.get("peers", []):
             if not any(self._peer_matches_remove_key(peer, key) for key in remove_keys):
                 filtered.append(peer)
@@ -2477,6 +2483,7 @@ class WireGuardDriver(CoreDriver):
                 if self._peer_matches_remove_key(peer, key):
                     matched.add(key)
             peer_id = str(peer.get("id") or "")
+            changed_ids.add(str(peer.get("node_id") or peer_id))
             email = str(peer.get("email") or "")
             if peer_id:
                 drop_keys.append(peer_id)
@@ -2488,11 +2495,15 @@ class WireGuardDriver(CoreDriver):
         if drop_keys:
             iface["peers"] = filtered
             stripped = await self._validate_before_apply(iface)
-            await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface)
+            peer_delta = self._single_peer_delta(previous, iface, changed_ids)
+            member_ids = changed_ids if peer_delta is not None else None
+            await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface, member_ids=member_ids)
             try:
-                await self._apply_live(iface, stripped=stripped, drop_keys=drop_keys or None, hold_lock=False)
+                await self._apply_live(
+                    iface, stripped=stripped, drop_keys=drop_keys or None, hold_lock=False, peer_delta=peer_delta,
+                )
             except AgentError:
-                await self.store.put_doc(self.key, self._kind, str(previous.get("id")), previous)
+                await self.store.put_doc(self.key, self._kind, str(previous.get("id")), previous, member_ids=member_ids)
                 raise
 
         for key in unmatched:
@@ -3343,6 +3354,50 @@ class WireGuardDriver(CoreDriver):
             stderr = ""
         return {"name": name, "ok": ok, "stderr": stderr, "error": None if ok else (stderr or "wg-quick down failed")}
 
+    @staticmethod
+    def _single_peer_delta(
+        before: dict[str, Any], after: dict[str, Any], member_ids: set[str] | None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None] | None:
+        if member_ids is None or len(member_ids) != 1:
+            return None
+
+        def selected(peer: dict[str, Any]) -> bool:
+            return str(peer.get("node_id") or peer.get("id") or "") in member_ids
+
+        before_peers = before.get("peers") or []
+        after_peers = after.get("peers") or []
+        if [peer for peer in before_peers if not selected(peer)] != [
+            peer for peer in after_peers if not selected(peer)
+        ]:
+            return None
+        old = next((peer for peer in before_peers if selected(peer)), None)
+        new = next((peer for peer in after_peers if selected(peer)), None)
+
+        if old is not None and new is not None:
+            if old.get("public_key") != new.get("public_key") or old.get("address") != new.get("address"):
+                return None
+            if record_is_enabled(old) == record_is_enabled(new):
+                return None
+        return old, new
+
+    async def _apply_single_peer_delta(
+        self, name: str, delta: tuple[dict[str, Any] | None, dict[str, Any] | None],
+    ) -> bool:
+        old, new = delta
+        if new is not None and record_is_enabled(new):
+            public_key = str(new.get("public_key") or "").strip()
+            if not public_key or not str(new.get("allowed_ips") or "").strip():
+                return False
+            psk_files: list[Path] = []
+            try:
+                return await self._wg_set_chunked(name, [self._peer_add_argv(new, public_key, psk_files)])
+            finally:
+                for path in psk_files:
+                    path.unlink(missing_ok=True)
+        if old is not None and str(old.get("public_key") or "").strip():
+            return await self._remove_live_peer(name, str(old["public_key"]))
+        return False
+
     async def _apply_live(
         self,
         iface: dict[str, Any],
@@ -3352,6 +3407,7 @@ class WireGuardDriver(CoreDriver):
         drop_keys: list[str] | None = None,
         sync_egress: bool = True,
         hold_lock: bool = True,
+        peer_delta: tuple[dict[str, Any] | None, dict[str, Any] | None] | None = None,
     ) -> None:
         if hold_lock:
             async with self._iface_locks.lock(self._iface_lock_key(iface)):
@@ -3362,9 +3418,13 @@ class WireGuardDriver(CoreDriver):
                     drop_keys=drop_keys,
                     sync_egress=sync_egress,
                     hold_lock=False,
+                    peer_delta=peer_delta,
                 )
             return
+        requested = iface
         iface, stripped = await self._coalesce_apply_snapshot(iface, stripped)
+        if iface is not requested:
+            peer_delta = None
         if stripped is None:
             stripped = await self._validate_before_apply(iface)
 
@@ -3441,7 +3501,11 @@ class WireGuardDriver(CoreDriver):
             return
 
         try:
-            self._sync_conf(iface)
+            await asyncio.to_thread(self._sync_conf, iface)
+            if peer_delta is not None and await self._apply_single_peer_delta(name, peer_delta):
+                if sync_egress:
+                    await self._sync_peer_egress(drop_keys=drop_keys)
+                return
             # Same render validate_wg_conf_stripped already checked. A second
             # wg-quick strip of the file just written would repeat that work.
             if not (stripped or "").strip():

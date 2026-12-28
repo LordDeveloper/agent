@@ -474,3 +474,53 @@ def test_route_only_batch_switch_replaces_node_ip_and_clears_it_on_host_return(t
     asyncio.run(run())
 
     assert reconciled == [("eth0", "1.1.1.1"), (None, None)]
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_single_peer_restore_and_delete_do_not_sync_entire_interface(tmp_path, monkeypatch, batch):
+    store, driver = _driver(tmp_path)
+    commands = []
+
+    async def command(args, **_kwargs):
+        commands.append(list(args))
+        assert args[1] == "set"
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    async def up(_name):
+        return True
+
+    async def validate(_iface):
+        return "stripped\n"
+
+    async def no_egress(*_args, **_kwargs):
+        pass
+
+    monkeypatch.setattr("agent.drivers.wireguard.run", command)
+    driver._cli_bin = lambda: "wg"
+    driver._quick_bin = lambda: "wg-quick"
+    driver._interface_is_up = up
+    driver._validate_before_apply = validate
+    driver._sync_conf = lambda _iface: None
+    driver._sync_peer_egress = no_egress
+
+    async def run():
+        await store.open()
+        try:
+            iface = _iface()
+            iface["peers"][0]["is_enabled"] = False
+            await store.put_doc("wireguard", "interface", "1", iface)
+            if batch:
+                assert (await driver.batch_peers(1, [{"id": "p1", "is_enabled": True}]))["succeeded"] == 1
+                assert (await driver.batch_remove_peers(1, ids=["p1"]))["succeeded"] == 1
+            else:
+                assert (await driver.update_peer(1, "p1", {"is_enabled": True}))["is_enabled"]
+                assert await driver.delete_peer(1, "p1")
+            assert not (await driver.get_interface(1)).get("peers")
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+    assert commands == [
+        ["wg", "set", "wg0", "peer", "peer-public", "allowed-ips", "10.80.0.2/32", "persistent-keepalive", "0"],
+        ["wg", "set", "wg0", "peer", "peer-public", "remove"],
+    ]

@@ -1254,13 +1254,8 @@ class XrayDriver(CoreDriver):
             emails.append(email)
 
         async def lookup(email: str) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-            try:
-                rows = await self._api_call("list_users", tag, email)
-            except AgentError:
-                return {}, {}
-            return self._index_user_rows(
-                [normalize_xray_client(row) for row in rows if isinstance(row, dict)]
-            )
+            row = await self._filtered_live_user(tag, email)
+            return self._index_user_rows([normalize_xray_client(row)] if row is not None else [])
 
         parts = await bounded_gather(
             [lambda email=email: lookup(email) for email in emails],
@@ -1832,14 +1827,9 @@ class XrayDriver(CoreDriver):
         return row
 
     async def _find_live_user(self, tag: str, key: str) -> dict[str, Any] | None:
-        users: list[dict[str, Any]] = []
-        try:
-            users = await self._api_call("list_users", tag, key)
-        except AgentError:
-            users = []
-        for user in users:
-            if isinstance(user, dict) and self._row_matches_key(user, key):
-                return user
+        user = await self._filtered_live_user(tag, key)
+        if user is not None:
+            return user
         remembered = self._identity_email.get(key, "")
         if remembered and remembered != key:
             return await self._filtered_live_user(tag, remembered)
