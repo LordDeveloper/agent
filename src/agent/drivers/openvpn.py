@@ -374,24 +374,7 @@ class OpenVpnDriver(CoreDriver):
 
     async def _addresses_on_other_servers(self, subnet: str, server_id: int | str) -> set[str]:
         """Hosts already issued by a different OpenVPN server on this subnet."""
-        try:
-            target = normalize_openvpn_subnet(subnet)
-        except AgentError:
-            return set()
-        used: set[str] = set()
-        for row in await self.list_servers():
-            if str(row.get('id')) == str(server_id):
-                continue
-            try:
-                if normalize_openvpn_subnet(str(row.get('subnet') or '')) != target:
-                    continue
-            except AgentError:
-                continue
-            for user in row.get('users') or []:
-                addr = openvpn_host(user.get('address'))
-                if addr:
-                    used.add(addr)
-        return used
+        return await self._used_addresses(subnet, exclude_server_id=server_id)
 
     def _claim_address(
         self,
@@ -436,23 +419,24 @@ class OpenVpnDriver(CoreDriver):
             )
         return requested
 
-    async def _used_addresses(self, subnet: str) -> set[str]:
+    async def _used_addresses(
+        self, subnet: str, *, exclude_server_id: int | str | None = None, exclude_user_id: str | None = None,
+    ) -> set[str]:
         try:
             target = normalize_openvpn_subnet(subnet)
         except AgentError:
             return set()
-        used: set[str] = set()
-        for row in await self.list_servers():
+        server_ids = []
+        for row in await self.store.list_server_shells(self.key):
+            if exclude_server_id is not None and str(row.get('id')) == str(exclude_server_id):
+                continue
             try:
-                if normalize_openvpn_subnet(str(row.get('subnet') or '')) != target:
-                    continue
+                if normalize_openvpn_subnet(str(row.get('subnet') or '')) == target:
+                    server_ids.append(str(row['id']))
             except AgentError:
                 continue
-            for user in row.get('users') or []:
-                addr = str(user.get('address') or '').strip()
-                if addr:
-                    used.add(addr.split('/', 1)[0])
-        return used
+        addresses = await self.store.server_member_addresses(self.key, server_ids, exclude_user_id=exclude_user_id)
+        return {host for address in addresses if (host := openvpn_host(address))}
 
     async def _allocate_address(
         self,
@@ -462,12 +446,7 @@ class OpenVpnDriver(CoreDriver):
         exclude_user_id: str | None = None,
         start_after: str | None = None,
     ) -> str:
-        used = await self._used_addresses(subnet)
-        if exclude_user_id is not None:
-            for row in await self.list_servers():
-                for user in row.get('users') or []:
-                    if str(user.get('id')) == str(exclude_user_id):
-                        used.discard(str(user.get('address') or '').split('/', 1)[0].strip())
+        used = await self._used_addresses(subnet, exclude_user_id=exclude_user_id)
         preferred_host = str(preferred or '').strip()
         if preferred_host:
             preferred_host = assert_openvpn_address(subnet, preferred_host)
@@ -765,6 +744,16 @@ class OpenVpnDriver(CoreDriver):
                     log.warning('openvpn wipe %s failed: %s', path, exc)
         return removed
 
+    @staticmethod
+    def _user_addresses(server: dict[str, Any]) -> dict[str, Any]:
+        return {str(user.get('node_id') or user['id']): user.get('address') for user in server.get('users') or []}
+
+    def _changed_user_addresses(self, server: dict[str, Any], before: dict[str, Any]) -> set[str]:
+        return {
+            user_id for user_id, address in self._user_addresses(server).items()
+            if user_id not in before or before[user_id] != address
+        }
+
     async def add_user(
         self,
         server_id: int | str,
@@ -798,6 +787,7 @@ class OpenVpnDriver(CoreDriver):
         user.setdefault('username', _gen_username())
         user.setdefault('password', _gen_password())
         subnet_before = str(server.get('subnet') or '')
+        members_before = self._user_addresses(server) if staged_server is None else {}
         user['address'] = await self._bind_user_address(server, user.get('address'))
         user.setdefault('incoming', 0)
         user.setdefault('outgoing', 0)
@@ -813,7 +803,7 @@ class OpenVpnDriver(CoreDriver):
         if str(server.get('subnet') or '') != subnet_before:
             server['_pending_pool_subnet'] = str(server.get('subnet') or '')
         if staged_server is None:
-            await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids={str(user.get('node_id') or user['id'])})
+            await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids=self._changed_user_addresses(server, members_before))
             await self.audit.record('create', f'{self.key}/user/{user.get("id")}')
             if apply:
                 await self._commit_after_user_change(server, subnet_before)
@@ -856,6 +846,7 @@ class OpenVpnDriver(CoreDriver):
                 merged['password'] = user.get('password')
                 requested = openvpn_host(payload.get('address'))
                 current = openvpn_host(user.get('address'))
+                members_before = self._user_addresses(server) if requested and requested != current and staged_server is None else {}
                 if requested and requested != current:
                     merged['address'] = await self._bind_user_address(
                         server,
@@ -874,7 +865,10 @@ class OpenVpnDriver(CoreDriver):
                 if str(server.get('subnet') or '') != subnet_before:
                     server['_pending_pool_subnet'] = str(server.get('subnet') or '')
                 if staged_server is None:
-                    await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids={str(merged.get('node_id') or merged['id'])})
+                    member_ids = {str(merged.get('node_id') or merged['id'])}
+                    if members_before:
+                        member_ids.update(self._changed_user_addresses(server, members_before))
+                    await self.store.put_doc(self.key, self._kind, str(server.get('id')), server, member_ids=member_ids)
                     if apply:
                         await self._commit_after_user_change(server, subnet_before)
                 return merged

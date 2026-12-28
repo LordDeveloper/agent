@@ -220,6 +220,9 @@ class XrayDriver(CoreDriver):
         self._inbound_locks: dict[str, asyncio.Lock] = {}
         self._config_lock = threading.Lock()
         self._config_cache: tuple[str, int, int, int, int, dict[str, Any]] | None = None
+        self._inbound_index_config: dict[str, Any] | None = None
+        self._inbounds_by_tag: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._inbounds_by_id: dict[str, tuple[int, dict[str, Any]]] = {}
         self._usage_identity_cache: tuple[
             dict[str, Any], tuple[tuple[Any, str, tuple[tuple[str, str], ...]], ...]
         ] | None = None
@@ -1191,6 +1194,26 @@ class XrayDriver(CoreDriver):
             if isinstance(row, dict) and scopes.get(str(row.get("tag") or ""), DEFAULT_SCOPE) == owner
         ]
 
+    def _indexed_inbound(
+        self, config: dict[str, Any], inbound_id: int | str, tag: str,
+    ) -> dict[str, Any] | None:
+        if self._inbound_index_config is not config:
+            self._inbounds_by_tag.clear()
+            self._inbounds_by_id.clear()
+            for position, row in enumerate(config.get("inbounds") or []):
+                if not isinstance(row, dict):
+                    continue
+                entry = (position, row)
+                self._inbounds_by_tag.setdefault(str(row.get("tag") or "").strip(), entry)
+                self._inbounds_by_id.setdefault(str(row.get("id") or ""), entry)
+            self._inbound_index_config = config
+
+        tagged = self._inbounds_by_tag.get(tag)
+        identified = self._inbounds_by_id.get(str(inbound_id))
+        if tagged is not None and (identified is None or tagged[0] <= identified[0]):
+            return tagged[1]
+        return identified[1] if identified is not None else None
+
     async def _copy_inbound_from_disk(
         self,
         inbound_id: int | str,
@@ -1198,15 +1221,10 @@ class XrayDriver(CoreDriver):
         include_clients: bool,
     ) -> dict[str, Any] | None:
         config = await self._cached_config()
-        for row in config.get("inbounds") or []:
-            if not isinstance(row, dict):
-                continue
-            if not self._row_matches_inbound_id(row, inbound_id, tag):
-                continue
-            if include_clients:
-                return self._normalize(row)
-            return self._shell_from_row(row)
-        return None
+        row = self._indexed_inbound(config, inbound_id, tag)
+        if row is None:
+            return None
+        return self._normalize(row) if include_clients else self._shell_from_row(row)
 
     async def _attach_live_users(self, inbound: dict[str, Any]) -> dict[str, Any]:
         tag = str(inbound.get("tag") or "").strip()
@@ -1803,17 +1821,9 @@ class XrayDriver(CoreDriver):
     async def _client_copy_from_disk(self, inbound_id: int | str, key: str) -> dict[str, Any] | None:
         """One client off the cached document. Does not copy the rest of the file."""
         config = await self._cached_config()
-        tag = self.inbound_tag(inbound_id)
-        for inbound in config.get("inbounds") or []:
-            if not isinstance(inbound, dict):
-                continue
-            inbound_tag = str(inbound.get("tag") or "").strip()
-            if inbound_tag != tag and str(inbound.get("id") or "") != str(inbound_id):
-                continue
-            client = self._find_client(inbound, key)
-            if client is not None:
-                return normalize_xray_client(client)
-        return None
+        inbound = self._indexed_inbound(config, inbound_id, self.inbound_tag(inbound_id))
+        client = self._find_client(inbound, key) if inbound is not None else None
+        return normalize_xray_client(client) if client is not None else None
 
     async def _live_client_record(self, client: dict[str, Any], key: str) -> dict[str, Any]:
         row = await self._with_stored_quota(client, include_flags=True)
@@ -3260,15 +3270,11 @@ class XrayDriver(CoreDriver):
         if not key:
             return ""
         try:
-            config = await self.read_config()
+            config = await self._cached_config()
         except AgentError:
             return ""
-        for inbound in config.get("inbounds") or []:
-            if not isinstance(inbound, dict):
-                continue
-            inbound_tag = str(inbound.get("tag") or "").strip()
-            if inbound_tag != tag and str(inbound.get("id") or "") != str(inbound_id):
-                continue
+        inbound = self._indexed_inbound(config, inbound_id, tag)
+        if inbound is not None:
             for row in xray_client_rows(inbound):
                 cid = str(row.get("id") or "").strip()
                 email = str(row.get("email") or "").strip()
@@ -3409,17 +3415,12 @@ class XrayDriver(CoreDriver):
         if not isinstance(config, dict):
             return "", ""
         wanted_tag = self.inbound_tag(inbound_id)
-        for inbound in config.get("inbounds") or []:
-            if not isinstance(inbound, dict):
-                continue
-            inbound_tag = str(inbound.get("tag") or "").strip()
-            if inbound_tag != wanted_tag and str(inbound.get("id") or "") != str(inbound_id):
-                continue
+        inbound = self._indexed_inbound(config, inbound_id, wanted_tag)
+        if inbound is not None:
+            tag = str(inbound.get("tag") or "").strip() or wanted_tag
             for row in xray_client_rows(inbound):
-                if not self._row_matches_key(row, client_key):
-                    continue
-                email = str(row.get("email") or "").strip()
-                return inbound_tag or wanted_tag, email or client_key
+                if self._row_matches_key(row, client_key):
+                    return tag, str(row.get("email") or "").strip() or client_key
         return "", ""
 
     async def _client_email_from_users(self, tag: str, client_key: str) -> str:
@@ -3631,6 +3632,9 @@ class XrayDriver(CoreDriver):
     def _invalidate_config_cache(self) -> None:
         with self._config_lock:
             self._config_cache = None
+            self._inbound_index_config = None
+            self._inbounds_by_tag.clear()
+            self._inbounds_by_id.clear()
             self._usage_identity_cache = None
             self._empty_panel_quota_scan = None
 

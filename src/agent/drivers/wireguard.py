@@ -1823,6 +1823,12 @@ class WireGuardDriver(CoreDriver):
         await self._migrate_keepalive_opt_in()
         return await self.store.list_docs(self.key, self._kind)
 
+    async def _interface_lock_key_for_id(self, interface_id: int | str) -> str:
+        shell = await self.store.get_interface_shell(self.key, str(interface_id))
+        if shell and row_visible(self.key, shell.get("scope")):
+            return self._iface_lock_key(shell)
+        return self._iface_lock_key(await self.get_interface(interface_id))
+
     async def get_interface(self, interface_id: int | str) -> dict[str, Any]:
         by_id = await self.store.get_doc(self.key, self._kind, str(interface_id))
         if by_id and row_visible(self.key, by_id.get("scope")):
@@ -1908,8 +1914,8 @@ class WireGuardDriver(CoreDriver):
         member_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         if hold_lock:
-            current = await self.get_interface(interface_id)
-            async with self._iface_locks.lock(self._iface_lock_key(current)):
+            lock_key = await self._interface_lock_key_for_id(interface_id)
+            async with self._iface_locks.lock(lock_key):
                 return await self.update_interface(
                     interface_id,
                     payload,
@@ -1928,6 +1934,13 @@ class WireGuardDriver(CoreDriver):
         _ensure_interface_address(iface, previous_subnet=old_subnet or None)
         bring_up = _interface_needs_recycle(previous, iface)
         stripped = await self._validate_before_apply(iface)
+        if member_ids is not None:
+            # Reserving an explicitly requested address can move a different peer.
+            prior_peers = {str(peer.get("node_id") or peer["id"]): peer for peer in previous.get("peers", [])}
+            member_ids = member_ids | {
+                key for peer in iface.get("peers", [])
+                if (key := str(peer.get("node_id") or peer["id"])) and prior_peers.get(key) != peer
+            }
         await self.store.put_doc(self.key, self._kind, str(iface.get("id")), iface, member_ids=member_ids)
         try:
             await self._apply_live(
@@ -1961,8 +1974,8 @@ class WireGuardDriver(CoreDriver):
         hold_lock: bool = True,
     ) -> dict[str, Any]:
         if hold_lock:
-            current = await self.get_interface(interface_id)
-            async with self._iface_locks.lock(self._iface_lock_key(current)):
+            lock_key = await self._interface_lock_key_for_id(interface_id)
+            async with self._iface_locks.lock(lock_key):
                 return await self.add_peer(interface_id, payload, hold_lock=False)
         iface = await self.get_interface(interface_id)
         peer = apply_panel_identity(normalize_peer(payload), store_kind="agent")
@@ -2008,8 +2021,8 @@ class WireGuardDriver(CoreDriver):
         hold_lock: bool = True,
     ) -> dict[str, Any]:
         if hold_lock:
-            current = await self.get_interface(interface_id)
-            async with self._iface_locks.lock(self._iface_lock_key(current)):
+            lock_key = await self._interface_lock_key_for_id(interface_id)
+            async with self._iface_locks.lock(lock_key):
                 return await self.update_peer(interface_id, peer_id, payload, hold_lock=False)
         iface = await self.get_interface(interface_id)
         for idx, peer in enumerate(iface.get("peers", [])):
@@ -2074,8 +2087,8 @@ class WireGuardDriver(CoreDriver):
         hold_lock: bool = True,
     ) -> bool:
         if hold_lock:
-            current = await self.get_interface(interface_id)
-            async with self._iface_locks.lock(self._iface_lock_key(current)):
+            lock_key = await self._interface_lock_key_for_id(interface_id)
+            async with self._iface_locks.lock(lock_key):
                 return await self.delete_peer(interface_id, peer_id, hold_lock=False)
         iface = await self.get_interface(interface_id)
         _ensure_address_cursor(iface)
@@ -2265,8 +2278,8 @@ class WireGuardDriver(CoreDriver):
         hold_lock: bool = True,
     ) -> dict[str, Any]:
         if hold_lock:
-            current = await self.get_interface(interface_id)
-            async with self._iface_locks.lock(self._iface_lock_key(current)):
+            lock_key = await self._interface_lock_key_for_id(interface_id)
+            async with self._iface_locks.lock(lock_key):
                 return await self.batch_peers(
                     interface_id,
                     peers,
@@ -2445,8 +2458,8 @@ class WireGuardDriver(CoreDriver):
         hold_lock: bool = True,
     ) -> dict[str, Any]:
         if hold_lock:
-            current = await self.get_interface(interface_id)
-            async with self._iface_locks.lock(self._iface_lock_key(current)):
+            lock_key = await self._interface_lock_key_for_id(interface_id)
+            async with self._iface_locks.lock(lock_key):
                 return await self.batch_remove_peers(
                     interface_id,
                     emails=emails,

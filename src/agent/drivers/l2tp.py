@@ -349,24 +349,23 @@ class L2tpDriver(CoreDriver):
                 return candidate
         raise AgentError('VALIDATION_ERROR', 'No free /16 subnet for L2TP server')
 
-    async def _used_addresses_for_subnet(self, subnet: str) -> set[str]:
+    async def _used_addresses_for_subnet(
+        self, subnet: str, *, exclude_user_id: str | None = None, host: str | None = None,
+    ) -> set[str]:
         """Collect assigned IPs across all L2TP servers that share this /16."""
         try:
             target = normalize_l2tp_subnet(subnet)
         except AgentError:
             return set()
-        used: set[str] = set()
-        for row in await self.list_servers():
+        server_ids = []
+        for row in await self.store.list_server_shells(self.key):
             try:
-                if normalize_l2tp_subnet(str(row.get('subnet') or '')) != target:
-                    continue
+                if normalize_l2tp_subnet(str(row.get('subnet') or '')) == target:
+                    server_ids.append(str(row['id']))
             except AgentError:
                 continue
-            for user in row.get('users') or []:
-                addr = str(user.get('address') or '').strip()
-                if addr:
-                    used.add(addr)
-        return used
+        addresses = await self.store.server_member_addresses(self.key, server_ids, exclude_user_id=exclude_user_id, host=host)
+        return {host for address in addresses if (host := _l2tp_host(address))}
 
     async def _allocate_l2tp_address(
         self,
@@ -381,16 +380,10 @@ class L2tpDriver(CoreDriver):
         A preferred (database) address is used as-is. It is never replaced with
         the first free host when it does not fit or is already taken.
         """
-        used = await self._used_addresses_for_subnet(subnet)
-        if exclude_user_id is not None:
-            for row in await self.list_servers():
-                for user in row.get('users') or []:
-                    if str(user.get('id')) == str(exclude_user_id):
-                        used.discard(str(user.get('address') or '').strip())
-
         preferred_host = _l2tp_host(preferred)
         if preferred_host:
             preferred_host = assert_l2tp_address(subnet, preferred_host)
+            used = await self._used_addresses_for_subnet(subnet, exclude_user_id=exclude_user_id, host=preferred_host)
             if preferred_host in used:
                 raise AgentError(
                     'VALIDATION_ERROR',
@@ -401,6 +394,7 @@ class L2tpDriver(CoreDriver):
                 _note_l2tp_issued(server, preferred_host)
             return preferred_host
 
+        used = await self._used_addresses_for_subnet(subnet, exclude_user_id=exclude_user_id)
         floor = None
         if server is not None:
             _ensure_l2tp_cursor(server, used)
@@ -637,10 +631,12 @@ class L2tpDriver(CoreDriver):
                     if existing_addr:
                         assert_l2tp_address(subnet, existing_addr)
                     # Another companion server may already own this IP — force a new one.
-                    used_by_others = await self._used_addresses_for_subnet(subnet)
-                    used_by_others.discard(existing_addr)
-                    if existing_addr and existing_addr in used_by_others:
-                        raise AgentError('VALIDATION_ERROR', f'Duplicate L2TP address [{existing_addr}]')
+                    if existing_addr:
+                        used_by_others = await self._used_addresses_for_subnet(
+                            subnet, exclude_user_id=existing_id, host=existing_addr,
+                        )
+                        if existing_addr in used_by_others:
+                            raise AgentError('VALIDATION_ERROR', f'Duplicate L2TP address [{existing_addr}]')
                     return await self._update_user_locked(server_id, existing_id, payload)
                 except AgentError:
                     # Subnet changed or duplicate IP — recreate with a free address.
@@ -724,8 +720,9 @@ class L2tpDriver(CoreDriver):
                 if requested and requested != current:
                     subnet = str(server.get('subnet') or '')
                     requested = assert_l2tp_address(subnet, requested)
-                    used = await self._used_addresses_for_subnet(subnet)
-                    used.discard(current)
+                    used = await self._used_addresses_for_subnet(
+                        subnet, exclude_user_id=str(user.get('node_id') or user.get('id') or ''), host=requested,
+                    )
                     if requested in used:
                         raise AgentError('VALIDATION_ERROR', f'L2TP address [{requested}] is already in use', 422)
                     merged['address'] = requested

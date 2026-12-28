@@ -5,7 +5,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import selectinload
 
@@ -643,6 +643,40 @@ class DocumentStore:
                     if row_visible(core, scope):
                         found.add(str(client_id))
         return sorted(found)
+
+    async def get_interface_shell(self, core: str, doc_id: str) -> dict[str, Any] | None:
+        """Read interface metadata without hydrating any peer rows."""
+        async with self._runtime.reading() as session:
+            row = await session.get(Interface, (core, str(doc_id)))
+            if row is None:
+                return None
+            return {**(row.config or {}), "id": row.id, "scope": str(row.scope or DEFAULT_SCOPE)}
+
+    async def server_member_addresses(
+        self, core: str, server_ids: list[str], *, exclude_user_id: str | None = None, host: str | None = None,
+    ) -> list[str]:
+        """Project addresses through the parent-server index without loading credentials."""
+        addresses: list[str] = []
+        ids = sorted(set(server_ids))
+        if not ids:
+            return addresses
+        address = Client.meta["address"].as_string()
+        async with self._runtime.reading() as session:
+            for offset in range(0, len(ids), 400):
+                query = select(address).where(
+                    Client.core_id == core,
+                    Client.parent_server_core_id == core,
+                    Client.parent_server_id.in_(ids[offset:offset + 400]),
+                    Client.parent_type == PARENT_SERVER,
+                    address.is_not(None),
+                )
+                if host:
+                    cleaned = func.trim(address)
+                    query = query.where(or_(cleaned == host, cleaned.startswith(host + '/', autoescape=True)))
+                if exclude_user_id:
+                    query = query.where(Client.id != exclude_user_id)
+                addresses.extend(str(value) for value in (await session.scalars(query)).all() if value)
+        return addresses
 
     async def get_server_shell(self, core: str, doc_id: str) -> dict[str, Any] | None:
         """Server config only. Does not load every user row."""

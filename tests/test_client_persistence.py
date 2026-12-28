@@ -562,3 +562,18 @@ async def test_member_delta_only_writes_named_client(tmp_path, core, kind, membe
         assert [row["id"] for row in saved[members]] == ["two"]
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_address_projection_excludes_one_owner_without_hiding_duplicate(tmp_path):
+    store = Store(tmp_path / "agent.db")
+    await store.open()
+    try:
+        for sid, cid, address in (("1", "one", "10.1.1.2"), ("2", "two", "10.1.1.2/32"), ("3", "three", "10.1.1.2")):
+            await store.put_doc("l2tp", "server", sid, {"id": sid, "users": [{"id": cid, "address": address}]})
+        assert await store.server_member_addresses(
+            "l2tp", ["1", "2"], exclude_user_id="one", host="10.1.1.2",
+        ) == ["10.1.1.2/32"]
+        assert await store.server_member_addresses("l2tp", ["1"], host="10.1.1.20") == []
+    finally:
+        await store.close()
