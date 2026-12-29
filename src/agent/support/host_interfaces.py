@@ -146,6 +146,29 @@ async def remove_interface_address(
             "prefix": prefix,
         }
 
+    # Manual node ownership must never imply ownership of host connectivity.
+    addresses = await _ip_json(["-j", "-4", "addr", "show", "dev", iface], runner)
+    routes = await _ip_json(["-j", "-4", "route", "get", "1.1.1.1"], runner)
+    if not isinstance(addresses, list) or not isinstance(routes, list):
+        raise ValueError("cannot verify host connectivity before removing an address")
+    primary = any(
+        info.get("local") == ip and not info.get("secondary", False)
+        for link in addresses if isinstance(link, dict)
+        for info in link.get("addr_info", []) if isinstance(info, dict)
+    )
+    default_source = any(
+        ip in (route.get("prefsrc"), route.get("src"))
+        for route in routes if isinstance(route, dict)
+    )
+    if primary or default_source:
+        return {
+            "removed": False,
+            "protected": True,
+            "interface": iface,
+            "address": ip,
+            "prefix": prefix,
+        }
+
     result = await execute(
         runner,
         ["ip", "addr", "del", f"{ip}/{prefix}", "dev", iface],

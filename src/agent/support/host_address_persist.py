@@ -218,13 +218,14 @@ async def replace_host_addresses(
     for row in previous:
         if row["address"] in wanted:
             continue
-        await remove_interface_address(
+        result = await remove_interface_address(
             row["interface"],
             row["address"],
             prefix=int(row["prefix"]),
             runner=runner,
         )
-        removed.append(row["address"])
+        if result.get("removed"):
+            removed.append(row["address"])
 
     added: list[str] = []
     for row in desired:
