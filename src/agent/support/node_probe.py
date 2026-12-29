@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import re
 import shutil
 import socket
@@ -972,6 +973,49 @@ async def probe_exit_interface(
     return failed
 
 
+async def _probe_http_proxy(outbound: dict[str, Any], *, runner: Runner | None = None) -> dict[str, Any]:
+    """Verify authenticated CONNECT and HTTPS, rather than only an open port."""
+    endpoint = _outbound_server(outbound)
+    if not endpoint:
+        return {'ok': False, 'message': 'HTTP proxy has no valid endpoint', 'protocol': 'http'}
+    if not shutil.which('curl'):
+        return {'ok': False, 'message': 'curl is not installed on the agent', 'protocol': 'http'}
+    host, port = endpoint
+    host = '[' + host + ']' if ':' in host else host
+    tls = (outbound.get('streamSettings') or {}).get('security') == 'tls'
+    proxy = ('https' if tls else 'http') + f'://{host}:{port}'
+    # Keep credentials off argv and out of diagnostic messages / process listings.
+    config = 'proxy = ' + json.dumps(proxy, ensure_ascii=False) + '\n'
+    servers = (outbound.get('settings') or {}).get('servers') or []
+    users = servers[0].get('users') or []
+    if users:
+        config += 'proxy-user = ' + json.dumps(str(users[0].get('user') or '') + ':' + str(users[0].get('pass') or ''), ensure_ascii=False) + '\n'
+    cmd = ['curl', '--disable', '--config', '-', '--noproxy', '', '--proxytunnel',
+           '--connect-timeout', str(CONNECT_TIMEOUT), '--max-time', str(PROBE_TIMEOUT),
+           '-sS', '-o', '/dev/null', '-w', '%{http_connect} %{http_code} %{time_total}',
+           'https://1.1.1.1/cdn-cgi/trace']
+    try:
+        result = await execute(runner, cmd, input_text=config, check=False, timeout=PROBE_TIMEOUT + 2)
+    except (subprocess.TimeoutExpired, OSError):
+        return {'ok': False, 'message': 'HTTP proxy CONNECT probe failed or timed out', 'protocol': 'http'}
+    parts = str(result.stdout or '').split()
+    connected = parts[0] if parts else ''
+    status, latency = _parse_curl_write_out(' '.join(parts[1:]))
+    ok = result.returncode == 0 and connected == '200' and 200 <= status < 400
+    if ok:
+        message = 'HTTPS traffic verified through HTTP proxy (TCP only; UDP is not supported)'
+    elif connected == '407':
+        message = 'HTTP proxy authentication failed (407)'
+    elif connected and connected != '000' and connected != '200':
+        message = f'HTTP proxy rejected CONNECT ({connected})'
+    else:
+        message = 'HTTP proxy could not complete CONNECT and HTTPS verification'
+    row = {'ok': ok, 'message': message, 'protocol': 'http', 'via': 'https_connect', 'udp_supported': False}
+    if ok and latency is not None:
+        row['latency_ms'] = latency
+    return row
+
+
 async def probe_outbound_tag(
     tag: str,
     outbounds: list[dict[str, Any]],
@@ -1044,6 +1088,9 @@ async def probe_outbound_tag(
         if ping_ms is not None:
             failed['latency_ms'] = ping_ms
         return failed
+
+    if protocol == 'http':
+        return await _probe_http_proxy(outbound, runner=runner)
 
     if protocol in {'dns', 'loopback'}:
         return {'ok': True, 'message': f'{protocol} outbound — no egress test', 'protocol': protocol}
@@ -1208,7 +1255,8 @@ async def probe_region_node(
     if seen_message:
         message = seen_message
     elif ok:
-        message = 'traffic is flowing through this node'
+        successful = next((check for check in checks.values() if isinstance(check, dict) and check.get('ok')), {})
+        message = str(successful.get('message') or 'traffic is flowing through this node')
     else:
         message = failure_messages[0] if failure_messages else 'failed'
 

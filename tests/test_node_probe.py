@@ -419,3 +419,51 @@ def test_curl_speed_mbps_binds_interface_name(_which, monkeypatch):
     # Must not rewrite iface name to a shared tunnel IP.
     assert '10.' not in curl_cmds[0][curl_cmds[0].index('--interface') + 1]
     assert any(row[:3] == ['ip', 'route', 'replace'] and 'us' in row for row in seen)
+
+
+def test_http_proxy_probe_requires_connect_and_https(monkeypatch):
+    monkeypatch.setattr(node_probe.shutil, 'which', lambda _: '/usr/bin/curl')
+    outbound = {'tag': 'proxy', 'protocol': 'http', 'settings': {'servers': [
+        {'address': 'proxy.example', 'port': 8080, 'users': [{'user': 'alice', 'pass': 'secret'}]},
+    ]}}
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(returncode=0, stdout='200 200 0.125', stderr='')
+
+    result = asyncio.run(node_probe.probe_outbound_tag('proxy', [outbound], runner=runner))
+    assert result['ok'] is True
+    assert result['latency_ms'] == 125
+    assert result['udp_supported'] is False
+    args, kwargs = calls[0]
+    assert '--proxytunnel' in args
+    assert '--noproxy' in args
+    assert 'alice' not in ' '.join(args) and 'secret' not in ' '.join(args)
+    assert 'alice:secret' in kwargs['input_text']
+    assert 'http://proxy.example:8080' in kwargs['input_text']
+
+
+def test_http_proxy_open_port_does_not_count_as_traffic(monkeypatch):
+    monkeypatch.setattr(node_probe.shutil, 'which', lambda _: '/usr/bin/curl')
+    outbound = {'tag': 'proxy', 'protocol': 'http', 'settings': {'servers': [{'address': 'proxy.example', 'port': 8080}]}}
+    for code, output in [(56, '407 000 0.1'), (0, '000 200 0.1'), (0, '200 403 0.1'), (60, '200 000 0.1')]:
+        def runner(args, **kwargs):
+            return SimpleNamespace(returncode=code, stdout=output, stderr='private details')
+        result = asyncio.run(node_probe.probe_outbound_tag('proxy', [outbound], runner=runner))
+        assert result['ok'] is False
+        assert 'private details' not in result['message']
+    assert 'HTTPS verification' in result['message']
+
+
+def test_https_proxy_keeps_tls_and_authentication_failures_visible(monkeypatch):
+    monkeypatch.setattr(node_probe.shutil, 'which', lambda _: '/usr/bin/curl')
+    outbound = {'tag': 'proxy', 'protocol': 'http', 'streamSettings': {'security': 'tls'},
+                'settings': {'servers': [{'address': 'proxy.example', 'port': 443}]}}
+    def runner(args, **kwargs):
+        assert 'https://proxy.example:443' in kwargs['input_text']
+        assert '--insecure' not in args and '--proxy-insecure' not in args
+        return SimpleNamespace(returncode=56, stdout='407 000 0.1', stderr='')
+    result = asyncio.run(node_probe.probe_outbound_tag('proxy', [outbound], runner=runner))
+    assert result['ok'] is False
+    assert '407' in result['message']
