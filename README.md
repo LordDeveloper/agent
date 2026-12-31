@@ -276,3 +276,28 @@ Version 0.4.310 removes Xray stats preflights and full-user enumeration from
 normal client CRUD, uses targeted alias cleanup, and avoids repeated timed-out
 removes. See [Xray CRUD latency](docs/xray-crud-latency.md) for reproduction,
 validation, and remaining native-core latency limits.
+
+
+### SOCKS5 UDP exits for peer cores
+
+`POST /network/proxy-egress` prepares a private source-routed TUN exit for
+WireGuard, Amnezia, OpenVPN and L2TP. It accepts `type: socks5_udp`, `tag`,
+`host`, `port`, and optional SOCKS5 `username`/`password`. Preparation verifies
+UDP ASSOCIATE with a DNS round trip before exposing the interface to the panel.
+The returned `np...` interface is assigned using existing peer source policies.
+Xray continues to use the original SOCKS outbound directly.
+
+The first setup installs pinned sing-box 1.14.13 from its official GitHub release
+and checks the archive's pinned SHA-256 digest. Linux amd64/arm64, root,
+`/dev/net/tun`, systemd, and outbound HTTPS to GitHub are required. No host default
+route is installed: only selected peers use the proxy. The shared
+`agent-proxy-egress.service` restarts on failure and stops with the Agent.
+Configuration/credentials are private (0700 directory, 0600 files). API token
+scopes own separate bridge identities. `DELETE /network/proxy-egress/{tag}`
+removes only the caller's bridge and cleans its saved credentials.
+
+Peer proxy tables contain a device-independent blackhole fallback, preventing
+a missing TUN from falling through to the host main table. This integration
+uses the existing IPv4 peer source-routing support. Other protocol/IPv6 behavior
+must not be inferred from a SOCKS5 UDP label. The panel refuses activation when
+the upstream UDP test, native config check, or interface readiness check fails.

@@ -855,6 +855,11 @@ def render_apply_script(
         iface = str(row["iface"])
         if iface:
             masq.add(iface)
+        if re.fullmatch(r"np[0-9a-f]{10}", iface):
+            from agent.support.proxy_egress import guard_route_commands
+            guard = guard_route_commands(iface, table, cidr, pref)
+            lines.append('ip ' + ' '.join(guard[0]) + ' || exit 1')
+            lines.append(f'[ -n "$(ip -4 rule show from {cidr} table {table} 2>/dev/null)" ] || ip ' + ' '.join(guard[1]) + ' || exit 1')
         lookup_rows.append((addr, cidr, pref, iface, table))
 
     # Probe each exit once. PostUp runs this script while awg-quick/wg-quick is
@@ -876,6 +881,10 @@ def render_apply_script(
         lines.append("")
 
     for _addr, cidr, pref, iface, table in lookup_rows:
+        if re.fullmatch(r"np[0-9a-f]{10}", iface):
+            # The fail-closed lookup was already ensured before warming; do
+            # not delete/re-add it or accumulate duplicate rules on every boot.
+            continue
         # Install the table, then the rule, at a stable preference.
         # Do not sleep when the exit interface is missing.
         # NEVER delete the lookup rule on failure — that dumps traffic onto the
@@ -1755,6 +1764,18 @@ async def reconcile_core_egress(
 
     cache = _EgressCache()
     desired = desired_rules_from_interfaces(interfaces)
+    # A proxy TUN can disappear when its process restarts. A persistent
+    # device-independent blackhole prevents lookup from falling through to main.
+    for row in desired:
+        if re.fullmatch(r"np[0-9a-f]{10}", str(row.get("iface") or "")):
+            from agent.support.proxy_egress import guard_route_commands
+            table = int(row["table"])
+            guard = guard_route_commands(str(row["iface"]), table, str(row["cidr"]), rule_pref_for_addr(str(row["addr"])))
+            if not await _ip(runner, guard[0]):
+                raise AgentError("PROXY_EGRESS_FAILED", "Could not install proxy fail-closed route", 503)
+            if not await _has_from_lookup_rule(runner, cidr=str(row["cidr"]), table=table, cache=cache):
+                if not await _mutate_rule(runner, guard[1], cache):
+                    raise AgentError("PROXY_EGRESS_FAILED", "Could not install proxy source rule", 503)
     previous = await store.get_doc(core, _STATE_KIND, _STATE_ID) or {}
     prev_rules = [row for row in (previous.get("rules") or []) if isinstance(row, dict)]
     prev_by_addr = {

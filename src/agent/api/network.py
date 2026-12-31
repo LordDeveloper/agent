@@ -392,3 +392,25 @@ async def egress_status(request: Request):
         "tunnels": await all_tunnel_interface_names(store),
         "rule_count": len(rules),
     }
+
+
+@router.post('/proxy-egress')
+async def prepare_proxy_egress(request: Request):
+    from agent.support.proxy_egress import ensure
+
+    result = await ensure(str(request.app.state.settings.data_dir), await request.json())
+    if result.get('changed') or result.get('removed'):
+        await repair_peer_egress(request.app.state.store, data_dir=request.app.state.settings.data_dir)
+    return {'success': True, **result}
+
+
+@router.delete('/proxy-egress/{tag}')
+async def remove_proxy_egress(tag: str, request: Request):
+    from pathlib import Path
+    from agent.auth_scope import current_scope
+    from agent.support.proxy_egress import remove
+
+    result = await asyncio.to_thread(remove, Path(request.app.state.settings.data_dir).resolve(), current_scope(), tag)
+    if result.get('changed') or result.get('removed'):
+        await repair_peer_egress(request.app.state.store, data_dir=request.app.state.settings.data_dir)
+    return {'success': True, **result}
