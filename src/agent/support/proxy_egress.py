@@ -139,7 +139,7 @@ def build_config(rows: dict) -> dict:
         address = str(ipaddress.IPv4Address(int(ipaddress.IPv4Address('198.18.0.1')) + index * 4))
         inbounds.append({'type': 'tun', 'tag': key, 'interface_name': key,
                          'address': [address + '/30'], 'mtu': 1280,
-                         'auto_route': False, 'stack': 'gvisor'})
+                         'auto_route': False, 'stack': 'mixed'})
         outbound = {'type': 'socks', 'tag': key, 'server': row['host'], 'server_port': row['port'], 'version': '5'}
         if row.get('username'):
             outbound.update(username=row['username'], password=row.get('password', ''))
@@ -238,7 +238,12 @@ def configure(data_dir: Path, scope: str, proxy: dict) -> dict:
         rows_path = root / 'nodes.json'
         rows = json.loads(rows_path.read_text()) if rows_path.exists() else {}
         previous = rows.get(key)
-        if previous == proxy and Path('/sys/class/net', key).exists() and UNIT_PATH.exists():
+        live_path = root / 'config.json'
+        try:
+            tuning_current = live_path.exists() and json.loads(live_path.read_text()) == build_config(rows)
+        except (OSError, ValueError):
+            tuning_current = False
+        if previous == proxy and tuning_current and Path('/sys/class/net', key).exists() and UNIT_PATH.exists():
             try:
                 _run(['systemctl', 'is-active', '--quiet', SERVICE])
                 return {'interface': key, 'udp_verified': True, 'ready': True, 'changed': False}

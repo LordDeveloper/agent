@@ -55,6 +55,8 @@ class ProxyBridgeTests(unittest.TestCase):
         config = bridge.build_config({a: self.proxy(username='user', password='secret'), b: self.proxy(host='second.example')})
         self.assertEqual(2, len(config['inbounds']))
         self.assertTrue(all(not row['auto_route'] for row in config['inbounds']))
+        self.assertTrue(all(row['stack'] == 'mixed' for row in config['inbounds']))
+        self.assertTrue(all(row['mtu'] == 1280 for row in config['inbounds']))
         self.assertEqual({'action': 'reject'}, config['route']['rules'][-1])
         self.assertTrue(all(row['type'] == 'socks' for row in config['outbounds']))
         self.assertEqual({a, b}, {row['outbound'] for row in config['route']['rules'][:-1]})
@@ -131,6 +133,25 @@ class ProxyBridgeTests(unittest.TestCase):
             self.assertEqual(2, len(json.loads((root / 'proxy-egress/nodes.json').read_text())))
             self.assertIn('PartOf=agent.service', (root / 'proxy.service').read_text())
             self.assertFalse((root / 'proxy-egress/candidate.json').exists())
+
+    def test_existing_bridge_receives_updated_tcp_stack_once_without_credential_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe, run = self.host(root)
+            bridge.configure(root, 'a', self.proxy())
+            live = root / 'proxy-egress/config.json'
+            legacy = json.loads(live.read_text())
+            for inbound in legacy['inbounds']:
+                inbound['stack'] = 'gvisor'
+            live.write_text(json.dumps(legacy))
+            run.reset_mock()
+            result = bridge.configure(root, 'a', self.proxy())
+            self.assertTrue(result['changed'])
+            self.assertEqual('mixed', json.loads(live.read_text())['inbounds'][0]['stack'])
+            self.assertTrue(any('restart' in call.args[0] for call in run.call_args_list))
+            run.reset_mock()
+            self.assertFalse(bridge.configure(root, 'a', self.proxy())['changed'])
+            self.assertFalse(any('restart' in call.args[0] for call in run.call_args_list))
 
     def test_failed_service_restart_restores_last_config_and_keeps_old_credentials(self):
         with tempfile.TemporaryDirectory() as directory:

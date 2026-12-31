@@ -301,3 +301,12 @@ a missing TUN from falling through to the host main table. This integration
 uses the existing IPv4 peer source-routing support. Other protocol/IPv6 behavior
 must not be inferred from a SOCKS5 UDP label. The panel refuses activation when
 the upstream UDP test, native config check, or interface readiness check fails.
+
+
+Proxy bridge tuning uses the mixed TUN stack (system TCP, gVisor UDP) rather
+than routing TCP through gVisor too. MTU remains a conservative 1280; the
+existing peer-egress MSS clamp follows path MTU. No global sysctl, forced BBR,
+TCP-over-UDP encapsulation, or duplicate MSS firewall rules are installed.
+Saving/resyncing an existing bridge compares the generated configuration as
+well as its credentials, so stack changes are applied once after an upgrade;
+unchanged configurations do not restart the shared proxy process.
