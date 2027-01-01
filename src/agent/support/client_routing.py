@@ -243,6 +243,20 @@ def _contains(actual: Any, wanted: Any) -> bool:
     return actual == wanted
 
 
+def _outbound_matches(actual: dict | None, wanted: dict) -> bool:
+    if not isinstance(actual, dict):
+        return False
+    # A legacy flat proxy address overrides settings.servers in Xray. Treat it
+    # as a material difference, not as a harmless extra key in the live object.
+    if str(wanted.get('protocol') or '').lower() in {'http', 'socks'}:
+        expected = wanted.get('settings') or {}
+        live = actual.get('settings') or {}
+        if isinstance(expected, dict) and isinstance(live, dict) and expected.get('servers'):
+            if live.get('address'):
+                return False
+    return _contains(actual, wanted)
+
+
 def _matches(rule: dict | None, desired: dict | None) -> bool:
     if desired is None:
         return rule is None
@@ -251,11 +265,14 @@ def _matches(rule: dict | None, desired: dict | None) -> bool:
     return all(rule.get(key) == desired.get(key) for key in ('user', 'inboundTag', 'outboundTag', 'domain'))
 
 
-def _ordered(rules: list[dict]) -> list[dict]:
+def _ordered(rules: list[dict], direct_tags: set[str] | None = None) -> list[dict]:
+    direct_tags = {'direct', 'freedom'} | {str(tag).lower() for tag in (direct_tags or ())}
     specific, steering, fallback = [], [], []
     for rule in rules:
         constrained = any(rule.get(key) for key in ('domain', 'ip', 'port', 'source', 'sourceIP', 'protocol', 'attrs'))
-        if constrained or str(rule.get('tag') or rule.get('ruleTag')) == 'ads-block':
+        if not rule.get('user') and str(rule.get('outboundTag') or '').lower() in direct_tags:
+            fallback.append(rule)
+        elif constrained or str(rule.get('tag') or rule.get('ruleTag')) == 'ads-block':
             specific.append(rule)
         elif rule.get('user'):
             steering.append(rule)
@@ -282,13 +299,21 @@ async def apply(driver) -> dict:
         driver._invalidate_config_cache()
         config = await driver._cached_config()
         rules = deepcopy((config.get('routing') or {}).get('rules') or [])
+        outbounds = {row.get('tag'): row for row in config.get('outbounds', []) if isinstance(row, dict)}
+        direct_tags = {tag for tag, outbound in outbounds.items() if str(outbound.get('protocol') or '').lower() == 'freedom'}
         present = {str(rule.get('tag') or rule.get('ruleTag') or ''): rule for rule in rules if isinstance(rule, dict)}
         pending = [row for row in rows if row.get('applied') != row.get('version')
                    or not _matches(present.get(_tag(row)), _desired(row))
                    or not _matches(present.get(_tag(row) + ':ads'), _ads_rule(row))]
         if not pending:
+            # Upgrade an already-applied intent too; presence alone does not
+            # prove that a preceding public-IP/GeoIP direct rule cannot bypass it.
+            ordered = _ordered(rules, direct_tags)
+            if ordered != rules:
+                extras = {key: value for key, value in (config.get('routing') or {}).items() if key != 'rules'}
+                await driver.replace_rules(ordered, extras)
+                driver._invalidate_config_cache()
             return {'ok': True}
-        outbounds = {row.get('tag'): row for row in config.get('outbounds', []) if isinstance(row, dict)}
         # Resolve all outbound intents first, then write each group once.
         wanted_outbounds = {}
         for row in pending:
@@ -318,7 +343,7 @@ async def apply(driver) -> dict:
             existing = outbounds.get(tag)
             if existing is None:
                 new_outbounds.append(outbound)
-            elif _contains(existing, outbound):
+            elif _outbound_matches(existing, outbound):
                 unchanged_outbounds.append(outbound)
             else:
                 edited_outbounds.append(outbound)
@@ -376,7 +401,7 @@ async def apply(driver) -> dict:
         # Never remove a shared grouped rule and then try to add its survivors.
         extras = {key: value for key, value in (config.get('routing') or {}).items() if key != 'rules'}
         if next_rules != rules:
-            await driver.replace_rules(_ordered(next_rules), extras)
+            await driver.replace_rules(_ordered(next_rules, direct_tags), extras)
         driver._invalidate_config_cache()
         saved = await driver._cached_config()
         saved_rules = (saved.get('routing') or {}).get('rules') or []
